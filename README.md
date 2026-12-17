@@ -1,7 +1,6 @@
 # 악튜러스 iOS 포팅
 
-안드로이드 포팅 arctport(v1.2.1, 원작: 몽글님 https://blog.naver.com/yongbary)를
-iPhone/iPad로 옮기는 작업. 게임 데이터는 포함하지 않는다.
+안드로이드 포팅을 iPhone/iPad로 옮기는 작업. 게임 데이터는 포함하지 않는다.
 
 검토와 계획은 [PORTING.md](PORTING.md) 참고.
 
