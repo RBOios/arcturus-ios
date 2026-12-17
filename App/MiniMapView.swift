@@ -133,10 +133,13 @@ final class MiniMapView: UIView {
         let cs = Float(cos(rad)), sn = Float(sin(rad))
         let center = CGPoint(x: box.midX, y: box.midY)
 
-        ctx.setFillColor(UIColor(red: 0x10 / 255, green: 0x08 / 255, blue: 0x06 / 255, alpha: 0.69).cgColor)
-        ctx.fill(box)
+        let frame = UIBezierPath(roundedRect: box, cornerRadius: 6)
+        ctx.setFillColor(UIColor(red: 0x10 / 255, green: 0x08 / 255, blue: 0x06 / 255, alpha: 0xB0 / 255).cgColor)
+        ctx.addPath(frame.cgPath)
+        ctx.fillPath()
         ctx.saveGState()
-        ctx.clip(to: box)
+        ctx.addPath(frame.cgPath)
+        ctx.clip()
         // Map pixel (col, row) covers world x = col*5 - worldW/2 ..., row 0 = north.
         let left = Float(center.x) - (cx + worldW / 2) * sc
         let topY = Float(center.y) - (worldH / 2 - cz) * sc
@@ -203,9 +206,10 @@ final class MiniMapView: UIView {
         arrow.lineWidth = 1.5; arrow.stroke()
         ctx.restoreGState()
 
-        ctx.setStrokeColor(UIColor(red: 0xd3 / 255, green: 0xb6 / 255, blue: 0x46 / 255, alpha: 0.82).cgColor)
+        ctx.setStrokeColor(UIColor(red: 0xd3 / 255, green: 0xb6 / 255, blue: 0x46 / 255, alpha: 0xD0 / 255).cgColor)
         ctx.setLineWidth(2)
-        ctx.stroke(box.insetBy(dx: 1, dy: 1))
+        ctx.addPath(frame.cgPath)
+        ctx.strokePath()
         // Turning: a small N on the rim, the way north lies.
         if rotate {
             let rr = CGFloat(size) / 2 - 9

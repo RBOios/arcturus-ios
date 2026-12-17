@@ -21,6 +21,13 @@ final class GLView: UIView {
     private var vbo: GLuint = 0
     private var texUniform: GLint = -1
     private var setupDone = false
+    /// What was last presented, so an unchanged frame is not blitted and
+    /// presented again on every display tick (the game often runs below
+    /// the display rate; the layer keeps showing the last presented frame).
+    private var presentedTex: GLuint = 0
+    private var presentedRect = CGRect.zero
+    private var presentedDrawable = CGSize.zero
+    private var presentedFilter = true
 
     /// 0 keep aspect, 1 integer multiple, 2 stretch (Android aspect setting).
     var aspectMode = 0 { didSet { setNeedsDisplay() } }
@@ -28,12 +35,32 @@ final class GLView: UIView {
     var linearFilter = true
     /// The game's screen size, for the integer-multiple mode and touch mapping.
     var gameSize = CGSize(width: 640, height: 480)
+    /// Upright screens: the picture never starts above this y (the safe
+    /// area). It sits upper-centre with the pad wrapping around it, as in
+    /// the Android reference video.
+    var pictureTop: CGFloat = 0 { didSet { setNeedsDisplay() } }
 
     /// Where the picture sits inside this view, in points (top-left origin).
     /// Touch input maps through this rect into game coordinates.
     func pictureRect() -> CGRect {
         let vw = bounds.width, vh = bounds.height
         guard vw > 0, vh > 0, gameSize.width > 0, gameSize.height > 0 else { return bounds }
+        if vh > vw {
+            // Upright: full width, upper-centre, the pad wrapping around it
+            // (SELECT/START and the clusters overlap its lower corners).
+            // Stretch falls back to keep-aspect here, as on Android.
+            // About 85% of the width, upper-centre, so the shoulder row
+            // stays above it and SELECT/START sit over its lower corners.
+            let aspect = gameSize.width / gameSize.height
+            var dw = vw * 0.85, dh = dw / aspect
+            if aspectMode == 1 {
+                let k = min(Int(vw * 0.85 / gameSize.width), Int(vh / gameSize.height))
+                if k >= 1 { dw = gameSize.width * CGFloat(k); dh = gameSize.height * CGFloat(k) }
+            }
+            if dh > vh { dh = vh; dw = vh * aspect }
+            let y = max(min(pictureTop, vh / 4), (vh - dh) / 2 - vh * 0.11)
+            return CGRect(x: (vw - dw) / 2, y: y, width: dw, height: dh)
+        }
         switch aspectMode {
         case 1:
             let k = max(1, min(Int(vw / gameSize.width), Int(vh / gameSize.height)))
@@ -99,6 +126,11 @@ final class GLView: UIView {
     private func startDisplayLink() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(drawFrame))
+        // The game's vblank is 60 Hz; asking a 120 Hz display for 60 ticks
+        // halves the wakeups and blits for the same picture.
+        if #available(iOS 15.0, *) {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        }
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -204,17 +236,22 @@ final class GLView: UIView {
         setupGL()
         EAGLContext.setCurrent(context)
         guard ensureRenderbuffer() else { return }
+        var fw: Int32 = 0, fh: Int32 = 0, isNew: Int32 = 0
+        let tex = emu_view_frame(&fw, &fh, &isNew)
+        let r = pictureRect()
+        let drawable = CGSize(width: CGFloat(drawableW), height: CGFloat(drawableH))
+        if isNew == 0 && GLuint(tex) == presentedTex && r == presentedRect &&
+            drawable == presentedDrawable && linearFilter == presentedFilter {
+            return   // same frame already on screen; nothing to blit or present
+        }
         glBindFramebuffer(GLenum(GL_FRAMEBUFFER), framebuffer)
         glViewport(0, 0, GLsizei(drawableW), GLsizei(drawableH))
         glClearColor(0, 0, 0, 1)
         glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
 
-        var fw: Int32 = 0, fh: Int32 = 0, isNew: Int32 = 0
-        let tex = emu_view_frame(&fw, &fh, &isNew)
         if tex != 0 && fw > 0 && fh > 0 && program != 0 {
             // Viewport from pictureRect (points, top-left) into drawable pixels
             // (bottom-left origin).
-            let r = pictureRect()
             let s = contentScaleFactor
             glViewport(GLint(r.minX * s), GLint(CGFloat(drawableH) - r.maxY * s),
                        GLsizei(r.width * s), GLsizei(r.height * s))
@@ -232,5 +269,9 @@ final class GLView: UIView {
         }
         glBindRenderbuffer(GLenum(GL_RENDERBUFFER), renderbuffer)
         context.presentRenderbuffer(Int(GL_RENDERBUFFER))
+        presentedTex = GLuint(tex)
+        presentedRect = r
+        presentedDrawable = drawable
+        presentedFilter = linearFilter
     }
 }

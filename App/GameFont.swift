@@ -135,6 +135,15 @@ final class GameFont {
         return image
     }
 
+    /// Width of text rendered at the given height, matching nameImage when
+    /// the game glyphs are in use and uiFont otherwise (Android Font.width).
+    func textWidth(_ text: String, height: CGFloat) -> CGFloat {
+        if hasGameGlyphs, userFontName == nil {
+            return CGFloat(text.reduce(0) { $0 + advance($1) }) * height / 18
+        }
+        return (text as NSString).size(withAttributes: [.font: uiFont(size: height)]).width
+    }
+
     // MARK: - TrueType fonts (user import / bundled fallback)
 
     /// Registers a font file with the process and returns its PostScript name.

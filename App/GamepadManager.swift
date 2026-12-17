@@ -5,7 +5,7 @@ import GameController
 /// Android Prefs: 100 + PAD function for game functions, small numbers for
 /// app functions.
 enum PadAction {
-    static let ff = 3, qsave = 5, qload = 6, slotPrev = 7, slotNext = 8
+    static let ff = 3, ffToggle = 4, qsave = 5, qload = 6, slotPrev = 7, slotNext = 8
     static let menu = 9, mouse = 10, minimap = 11
     static func pad(_ f: Int) -> Int { 100 + f }
 
@@ -38,6 +38,9 @@ final class GamepadManager {
         ("a", "A"), ("b", "B"), ("x", "X"), ("y", "Y"),
         ("l1", "L1"), ("r1", "R1"), ("l2", "L2"), ("r2", "R2"),
         ("l3", "L3"), ("r3", "R3"), ("menu", "Menu"),
+        // Virtual-pad only (no physical button on iOS), listed so the button
+        // settings show their assignments like Android does.
+        ("select", "SELECT"), ("s1", "S1"), ("s2", "S2"), ("s3", "S3"), ("s4", "S4"),
         ("dpadUp", "십자 위"), ("dpadDown", "십자 아래"),
         ("dpadLeft", "십자 왼쪽"), ("dpadRight", "십자 오른쪽"),
     ]
@@ -55,6 +58,10 @@ final class GamepadManager {
         "l2": PadAction.minimap, "r2": PadAction.ff,
         "l3": PadAction.pad(17), "r3": PadAction.pad(10),
         "menu": PadAction.menu,
+        "select": PadAction.ffToggle,
+        /* the on-screen pad's spare buttons */
+        "s1": PadAction.qsave, "s2": PadAction.pad(15),
+        "s3": PadAction.pad(16), "s4": PadAction.pad(12),
     ]
 
     var onAction: ((Int, Bool) -> Void)?

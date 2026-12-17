@@ -79,6 +79,10 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
             selected: [2, 3, 4, 6, 8].firstIndex(of: prefs.ffSpeed) ?? 1) { [weak self] i in
             self?.prefs.ffSpeed = [2, 3, 4, 6, 8][i]; self?.changed()
         })
+        stack.addArrangedSubview(segmentedRow("배속 방식",
+            items: ["누르는 동안만", "누르면 고정"], selected: prefs.ffMode) { [weak self] i in
+            self?.prefs.ffMode = i; self?.changed()
+        })
         stack.addArrangedSubview(switchRow("자동 이어하기", on: prefs.autoResume) { [weak self] on in
             self?.prefs.autoResume = on; self?.changed()
         })
@@ -94,8 +98,9 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
 
         // 조작
         stack.addArrangedSubview(header("조작"))
-        stack.addArrangedSubview(switchRow("가상 패드", on: prefs.padVisible) { [weak self] on in
-            self?.prefs.padVisible = on; self?.changed()
+        stack.addArrangedSubview(segmentedRow("가상 패드",
+            items: ["자동", "켜기", "끄기"], selected: prefs.padMode) { [weak self] i in
+            self?.prefs.padMode = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("가상 패드 크기",
             items: ["작게", "보통", "크게"], selected: prefs.padSize) { [weak self] i in
@@ -105,7 +110,7 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
                                            min: 20, max: 100, step: 10, suffix: "%") { [weak self] v in
             self?.prefs.padOpacity = v; self?.changed()
         })
-        stack.addArrangedSubview(segmentedRow("왼쪽 조작",
+        stack.addArrangedSubview(segmentedRow("가상 패드 왼쪽 조작",
             items: ["십자키", "아날로그 스틱"], selected: prefs.leftStick ? 1 : 0) { [weak self] i in
             self?.prefs.leftStick = i == 1; self?.changed()
         })
@@ -119,9 +124,11 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         stack.addArrangedSubview(buttonRow("가상 패드 배치 편집") { [weak self] in
             self?.onEditPad?()
         })
-        stack.addArrangedSubview(buttonRow("게임패드 버튼 설정") { [weak self] in
-            self?.navigationController?.pushViewController(
-                GamepadSettingsViewController(), animated: true)
+        stack.addArrangedSubview(buttonRow("버튼 설정") { [weak self] in
+            guard let self else { return }
+            let vc = GamepadSettingsViewController()
+            vc.onChange = { [weak self] in self?.changed() }
+            self.navigationController?.pushViewController(vc, animated: true)
         })
 
         // 폰트

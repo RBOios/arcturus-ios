@@ -14,9 +14,10 @@ final class Prefs {
         ud.object(forKey: key) == nil ? def : ud.bool(forKey: key)
     }
 
-    /// Render resolution multiplier (emu_set_scale). Core default is 2, which is
-    /// what milestone 2 ran with, so keep 2 until the user changes it.
-    var scale: Int { get { min(4, max(1, int("scale", 2))) } set { ud.set(newValue, forKey: "scale") } }
+    /// Render resolution multiplier (emu_set_scale). Android default is 1;
+    /// 2x quadruples the fragment work for little gain at 640x480, and the
+    /// interpreter needs the GPU time back. A stored choice is respected.
+    var scale: Int { get { min(4, max(1, int("scale", 1))) } set { ud.set(newValue, forKey: "scale") } }
     /// 0 keep aspect, 1 integer multiple, 2 stretch to fill.
     var aspect: Int { get { int("aspect", 0) } set { ud.set(newValue, forKey: "aspect") } }
     /// 0 nearest, 1 linear.
@@ -32,7 +33,23 @@ final class Prefs {
     var seVol: Int { get { min(10, max(0, int("seVol", 10))) } set { ud.set(newValue, forKey: "seVol") } }
     /// Fast-forward multiplier.
     var ffSpeed: Int { get { int("ffSpeed", 3) } set { ud.set(newValue, forKey: "ffSpeed") } }
-    var padVisible: Bool { get { bool("padVisible", true) } set { ud.set(newValue, forKey: "padVisible") } }
+    /// Virtual pad: 0 auto (shown when no gamepad is connected), 1 on, 2 off
+    /// (Android vpad). Migrates the old on/off switch: off stays off, on
+    /// becomes auto, which is the Android default.
+    var padMode: Int {
+        get {
+            if ud.object(forKey: "padMode") == nil {
+                let mode = bool("padVisible", true) ? 0 : 2
+                ud.set(mode, forKey: "padMode")
+                return mode
+            }
+            let v = ud.integer(forKey: "padMode")
+            return v < 0 || v > 2 ? 0 : v
+        }
+        set { ud.set(newValue, forKey: "padMode") }
+    }
+    /// Fast forward: 0 hold, 1 toggle (Android ffMode).
+    var ffMode: Int { get { int("ffMode", 0) } set { ud.set(newValue, forKey: "ffMode") } }
     /// 0 small, 1 normal, 2 large.
     var padSize: Int { get { int("padSize", 1) } set { ud.set(newValue, forKey: "padSize") } }
     /// Percent, 20...100.
@@ -60,31 +77,31 @@ final class Prefs {
     var gamepadMap: [String: Int] {
         get {
             guard ud.object(forKey: "gamepadMap") != nil,
-                  let d = ud.dictionary(forKey: "gamepadMap") as? [String: Int]
+                  var d = ud.dictionary(forKey: "gamepadMap") as? [String: Int]
             else { return GamepadManager.defaultMap }
+            // SELECT and the spare buttons joined the map with the Android
+            // virtual pad; give maps saved before that their defaults once.
+            // (They have no physical button to clear them with, so filling
+            // only missing ones cannot resurrect a cleared assignment.)
+            for id in ["select", "s1", "s2", "s3", "s4"] where d[id] == nil {
+                d[id] = GamepadManager.defaultMap[id]
+            }
             return d
         }
         set { ud.set(newValue, forKey: "gamepadMap") }
     }
 
-    /// Moved/scaled/hidden virtual-pad controls, one layout per orientation,
-    /// like the Android VPad editor. Entry: dx, dy (fractions of the screen),
-    /// scale, hidden (0/1). Only controls the user changed are stored.
-    func padLayout(portrait: Bool) -> [String: [String: Double]] {
-        let key = portrait ? "padLayoutPortrait" : "padLayoutLandscape"
-        guard let data = ud.data(forKey: key),
-              let obj = try? JSONSerialization.jsonObject(with: data),
-              let dict = obj as? [String: [String: Double]]
-        else { return [:] }
-        return dict
+    /// Moved/resized/hidden virtual-pad controls, one layout per orientation,
+    /// in the Android VPad storage format ("i,ox,oy,s,h;...") under the
+    /// Android keys. The pre-VPad iOS layout (padLayoutPortrait/Landscape)
+    /// described different controls, so it is not migrated; it is left in
+    /// UserDefaults untouched and simply no longer read.
+    func vpadLayout(upright: Bool) -> String? {
+        ud.string(forKey: upright ? "vpadLayoutV" : "vpadLayoutH")
     }
-    func setPadLayout(portrait: Bool, _ layout: [String: [String: Double]]) {
-        let key = portrait ? "padLayoutPortrait" : "padLayoutLandscape"
-        if layout.isEmpty {
-            ud.removeObject(forKey: key)
-        } else if let data = try? JSONSerialization.data(withJSONObject: layout) {
-            ud.set(data, forKey: key)
-        }
+    func setVpadLayout(upright: Bool, _ v: String?) {
+        let key = upright ? "vpadLayoutV" : "vpadLayoutH"
+        if let v { ud.set(v, forKey: key) } else { ud.removeObject(forKey: key) }
     }
 
     /// The game's own screen mode, read once at emu_init: changing it needs a restart.

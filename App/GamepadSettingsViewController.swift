@@ -3,6 +3,9 @@ import UIKit
 /// Button assignment for a physical gamepad, mirroring the Android button
 /// settings page: tap a function, then press the physical button for it.
 final class GamepadSettingsViewController: UIViewController {
+    /// Called after any assignment change, so the virtual pad's labels and
+    /// lit state follow the mapping (Android spareLabels).
+    var onChange: (() -> Void)?
     private let prefs = Prefs.shared
     private let manager = GamepadManager.shared
     private let statusLabel = UILabel()
@@ -79,6 +82,7 @@ final class GamepadSettingsViewController: UIViewController {
         reset.contentHorizontalAlignment = .left
         reset.addAction(UIAction { [weak self] _ in
             self?.prefs.gamepadMap = GamepadManager.defaultMap
+            self?.onChange?()
             self?.rebuild()
         }, for: .touchUpInside)
         stack.addArrangedSubview(reset)
@@ -120,6 +124,7 @@ final class GamepadSettingsViewController: UIViewController {
             var map = self.prefs.gamepadMap
             map = map.filter { $0.value != action }
             self.prefs.gamepadMap = map
+            self.onChange?()
             self.rebuild()
         })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
@@ -136,6 +141,7 @@ final class GamepadSettingsViewController: UIViewController {
             var map = self.prefs.gamepadMap
             map[buttonId] = action
             self.prefs.gamepadMap = map
+            self.onChange?()
             self.capturing = nil
             self.rebuild()
         }
