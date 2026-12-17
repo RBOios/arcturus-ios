@@ -4,7 +4,7 @@
 
 검토와 계획은 [PORTING.md](PORTING.md) 참고.
 
-## 현재 단계: 마일스톤 3 (터치·스틱·저장·미니맵·설정)
+## 현재 단계: 마일스톤 4 (패드 편집·게임패드·방향 고정·폰트·재시작/종료)
 
 - `Core/` — 안드로이드판 C 코어 복사본. 렌더러는 `Core/gfx_ios.m`:
   안드로이드 GLES3 렌더러에서 EGL/AHardwareBuffer만 EAGLContext +
@@ -23,9 +23,21 @@
 - `App/SettingsViewController.swift` + `App/Prefs.swift` — 설정 화면과
   UserDefaults 저장: 게임 해상도(다시 시작 필요), 그래픽 선명도, 화면
   비율·필터, 미니맵, NPC 대화 거리, 배속, 음악·효과음 크기, 가상 패드
-  크기·투명도·왼쪽 조작, 포인터 속도, 자동 이어하기
-- 마일스톤 2(화면·소리·패드)는 GitHub Actions 빌드 성공, 서명 없는 IPA
-  생성까지 확인됐다. 실기기 검수는 이 단계에서 한다
+  크기·투명도·왼쪽 조작, 포인터 속도, 자동 이어하기, 화면 방향,
+  패드 배치 편집, 게임패드 버튼, 미니맵 폰트
+- `App/ViewController.swift` 메뉴에서 가상 패드 배치 편집(드래그 이동,
+  크기 조절, 숨기기/보이기, 처음대로 — 세로/가로 따로 저장), 게임 재시작
+  (상태 저장 후 이어하기 선택 가능), 앱 종료(자동 저장 선택 가능)
+- `App/GamepadManager.swift` + `App/GamepadSettingsViewController.swift` —
+  물리 게임패드(GameController) 입력과 버튼 리매핑. 기본 배치는 안드로이드와
+  같고, 빠른 저장/불러오기·배속·미니맵·메뉴 같은 앱 기능도 할당할 수 있다
+- 화면 방향 고정(자동/가로/세로) 설정
+- `App/GameFont.swift` — 게임 아카이브에서 글리프를 뽑아 미니맵 이름을
+  게임 글씨체로 표시(캐시는 Documents, 앱에 포함 안 됨). 설정에서 ttf/otf
+  폰트 파일을 가져오면 그 폰트를 우선 사용하고, 둘 다 없으면 번들된
+  NeoDunggeunmo를 쓴다
+- 마일스톤 3까지 GitHub Actions 빌드 성공, 서명 없는 IPA 생성까지
+  확인됐다. 실기기 검수는 이 단계에서 한다
 
 ## 빌드 (GitHub Actions)
 

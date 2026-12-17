@@ -14,6 +14,8 @@ targets:
       - sdk: OpenGLES.framework
       - sdk: AVFoundation.framework
       - sdk: QuartzCore.framework
+      - sdk: GameController.framework
+      - sdk: CoreText.framework
     info:
       path: App/Info.plist
       properties:
