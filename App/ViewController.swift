@@ -8,11 +8,15 @@ import Darwin
 /// one mapping serves both. Around it: touch mouse, save-state slots, minimap
 /// overlay, settings (Prefs), physical gamepad input with remapping, screen
 /// orientation lock, game/user fonts, and restart/quit in the app menu (START).
-/// Before the game starts a slim bar offers import/start/menu/log; once it is
-/// running the bar goes away and only a small fps/CPU readout remains.
+/// With no game imported, the Android first-run screen (FirstRunView,
+/// RetroMenu boxes) offers 불러오기, with only the pad's A/B over it; once a
+/// game exists the app auto-starts into it. The slim import/start/menu/log
+/// bar remains as the fallback when a stored game fails to initialise; once
+/// the game is running it goes away and only a small fps/CPU readout remains.
 final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private let prefs = Prefs.shared
     private let glView = GLView()
+    private let firstRunView = FirstRunView()
     private let vpad = VPadView()
     private let minimap = MiniMapView()
     private let statusLabel = UILabel()
@@ -36,6 +40,9 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private var ffOn: Bool { ffHeld || ffToggled }
     /// The game is running: the top bar is gone, START is the menu.
     private var overlayCompact = false
+    /// No game to auto-start: the RetroMenu first-run screen is up, the pad
+    /// shows only A/B, and A/B (touch, virtual, physical) answer it.
+    private var showingFirstRun = false
     private var gameW = 640, gameH = 480
 
     // Stick values: virtual pad and physical pad, merged like Android
@@ -99,8 +106,19 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             glView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
-        // Android layering: picture, minimap over it, pad above both.
+        // Android layering: picture, minimap over it, pad above both. The
+        // first-run boxes sit under the pad so its A/B stay visible and
+        // tappable; touches that miss them fall through to the choice row.
         view.addSubview(minimap)
+        firstRunView.frame = view.bounds
+        firstRunView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        firstRunView.isHidden = true
+        firstRunView.onImport = { [weak self] in
+            guard let self, self.showingFirstRun, self.presentedViewController == nil else { return }
+            self.importGame()
+        }
+        view.addSubview(firstRunView)
+        showingFirstRun = resolvedGamePath == nil
         vpad.frame = view.bounds
         vpad.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(vpad)
@@ -113,6 +131,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         GameFont.shared.registerBundled()
         GameFont.shared.loadCached()
         GameFont.shared.refreshUserFont()
+        firstRunView.reloadFont()
         stage("gamepad")
         wireGamepad()
         stage("settings")
@@ -121,7 +140,8 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         stage("ready, waiting for game")
         // Like Android: once a game has been imported, launching the app
         // goes straight into it (auto-resume picks up where it left off).
-        // The import bar only shows when there is no game to start.
+        // With no game, the first-run screen is already up instead.
+        refreshOverlay()
         if resolvedGamePath != nil {
             stage("auto-start: game already imported")
             overlayCompact = true
@@ -138,6 +158,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        firstRunView.frame = view.bounds
         vpad.frame = view.bounds
         vpad.layoutInset = view.safeAreaInsets
         vpad.layoutIfNeeded()
@@ -247,10 +268,21 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     /// Once the game runs, the import/start/log bar goes away (START opens
     /// the menu, log sharing is inside it) and only the small fps/CPU
     /// readout stays. The menu button returns only while the pad is hidden.
+    /// On the first-run screen everything but the boxes (and the pad's A/B)
+    /// is hidden, as on Android.
     private func refreshOverlay() {
-        topBar?.isHidden = overlayCompact
-        menuButton.isHidden = overlayCompact && !vpad.isHidden
-        if overlayCompact { logView.isHidden = true }
+        firstRunView.isHidden = !showingFirstRun
+        topBar?.isHidden = overlayCompact || showingFirstRun
+        menuButton.isHidden = showingFirstRun || (overlayCompact && !vpad.isHidden)
+        perfLabel.isHidden = showingFirstRun
+        if overlayCompact || showingFirstRun { logView.isHidden = true }
+    }
+
+    /// Enter/leave the first-run screen and resync pad + overlay.
+    private func setFirstRun(_ on: Bool) {
+        showingFirstRun = on
+        updateVpad()
+        refreshOverlay()
     }
 
     private func buildOSD() {
@@ -307,8 +339,25 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func padKey(_ id: String, down: Bool) {
+        // First run: the virtual A/B answer the boxes themselves, whatever
+        // the button settings make them do in the game.
+        if showingFirstRun {
+            if down { firstRunKey(id) }
+            return
+        }
         guard let action = prefs.gamepadMap[id] else { return }
         gamepadAction(action, down: down)
+    }
+
+    /// A 결정 (불러오기) / B 종료 on the first-run screen.
+    private func firstRunKey(_ id: String) {
+        guard showingFirstRun, presentedViewController == nil else { return }
+        if id == "a" {
+            importGame()
+        } else if id == "b" {
+            stage("first-run: B quit")
+            quitApp(saveFirst: false)
+        }
     }
 
     /// The shoulder/spare pills are named after what the button settings
@@ -350,10 +399,20 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     /// Auto: shown only while no gamepad is connected (Android updateVpad).
+    /// On the first-run screen only A/B show, unless a physical pad is
+    /// connected to answer with instead.
     private func updateVpad() {
-        let show = vpad.isEditing || prefs.padMode == 1 ||
-            (prefs.padMode == 0 && !GamepadManager.shared.isConnected)
+        vpad.firstRunMode = showingFirstRun
+        let show = showingFirstRun
+            ? !GamepadManager.shared.isConnected
+            : vpad.isEditing || prefs.padMode == 1 ||
+              (prefs.padMode == 0 && !GamepadManager.shared.isConnected)
         vpad.isHidden = !show
+        if showingFirstRun && show {
+            vpad.alpha = 1
+        } else if !vpad.isEditing {
+            vpad.alpha = CGFloat(prefs.padOpacity) / 100
+        }
         if !show {
             vpad.releaseAll()
             virtualLeft = (0, 0)
@@ -543,6 +602,12 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     private func wireGamepad() {
         let manager = GamepadManager.shared
+        // Physical A/B answer the first-run boxes raw, before mapping
+        // (Android RetroMenu.mapKey); gamepadAction then ignores the
+        // mapped action that follows.
+        manager.onRawButton = { [weak self] id, down in
+            if down { self?.firstRunKey(id) }
+        }
         manager.onAction = { [weak self] action, down in self?.gamepadAction(action, down: down) }
         manager.onSticks = { [weak self] lx, ly, rx, ry in
             guard let self else { return }
@@ -563,6 +628,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func gamepadAction(_ action: Int, down: Bool) {
+        if showingFirstRun { return }
         if action >= 100 {
             if started { emu_pad_button(Int32(action - 100), down ? 1 : 0) }
             return
@@ -882,6 +948,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         } catch {
             statusLabel.text = "가져오기 실패: \(error.localizedDescription)"
             refreshStatus()
+            if showingFirstRun { showOSD("가져오기 실패: \(error.localizedDescription)") }
             return
         }
         refreshStatus()
@@ -889,10 +956,18 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         if started {
             restartGame(saveFirst: false)
         } else {
+            setFirstRun(false)
             overlayCompact = true
             refreshOverlay()
             startGame()
         }
+    }
+
+    /// Picker cancelled: back to wherever we were (the first-run boxes if
+    /// there is still no game).
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        stage("import cancelled")
+        refreshOverlay()
     }
 
     @objc private func startGame() {

@@ -22,6 +22,18 @@ final class VPadView: UIView {
     var onStick: ((Float, Float) -> Void)?
     var onLeftStick: ((Float, Float) -> Void)?
 
+    /// First-run screen: only the A/B buttons show (and take touches), in
+    /// their usual places, over the RetroMenu-style boxes. Layout-editor
+    /// hidden flags do not apply to them here.
+    var firstRunMode = false {
+        didSet {
+            if firstRunMode != oldValue {
+                releaseAll()
+                setNeedsDisplay()
+            }
+        }
+    }
+
     /* controls: 0 = d-pad (or left stick), 1-4 round buttons, 5-15 pills, 16 = right stick */
     private static let codes = ["", "a", "b", "x", "y",
                                 "l1", "r1", "l3", "select", "start",
@@ -420,6 +432,14 @@ final class VPadView: UIView {
 
     /* ---------------- play ---------------- */
     private func hit(_ x: CGFloat, _ y: CGFloat) -> Int {
+        if firstRunMode {
+            var best = -1, bd = CGFloat.greatestFiniteMagnitude
+            for i in 1...2 {
+                let ex = x - cx[i], ey = y - cy[i], d = ex * ex + ey * ey, r = rad[i] * 1.3
+                if d <= r * r && d < bd { bd = d; best = i }
+            }
+            return best
+        }
         if !hid[0] {
             let dx = x - cx[0], dy = y - cy[0]
             if dx * dx + dy * dy <= rad[0] * rad[0] * 1.3 * 1.3 { return 0 }
@@ -610,7 +630,8 @@ final class VPadView: UIView {
             ctx.fill(bounds)
         }
         for i in 0..<VPadView.n {
-            if hid[i] && !editing { continue }
+            if firstRunMode && i != 1 && i != 2 { continue }
+            if hid[i] && !editing && !firstRunMode { continue }
             let dimmed = editing && hid[i]
             if dimmed {
                 ctx.saveGState()

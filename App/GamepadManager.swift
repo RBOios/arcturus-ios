@@ -65,6 +65,9 @@ final class GamepadManager {
     ]
 
     var onAction: ((Int, Bool) -> Void)?
+    /// Raw button id, before the button-settings mapping. The first-run
+    /// screen answers the physical A/B themselves, like Android's menu keys.
+    var onRawButton: ((String, Bool) -> Void)?
     var onSticks: ((Float, Float, Float, Float) -> Void)?
     /// While set, the next physical press is consumed for button assignment.
     var onCapture: ((String) -> Void)?
@@ -138,6 +141,7 @@ final class GamepadManager {
                 capture(id)
                 return
             }
+            self.onRawButton?(id, pressed)
             if let action = Prefs.shared.gamepadMap[id] {
                 self.onAction?(action, pressed)
             }
