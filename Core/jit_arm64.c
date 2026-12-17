@@ -641,10 +641,19 @@ static Blk *translate(u32 eip, u32 tp) {
 }
 
 static sigjmp_buf fault_jmp; static volatile int in_jit; static struct sigaction old_segv, old_bus;
+#ifdef __APPLE__
+#define UC_PC(uc) ((uc)->uc_mcontext->__ss.__pc)
+#define UC_REG(uc, n) ((uc)->uc_mcontext->__ss.__x[n])
+#define UC_LR(uc) ((uc)->uc_mcontext->__ss.__lr)
+#else
+#define UC_PC(uc) ((uc)->uc_mcontext.pc)
+#define UC_REG(uc, n) ((uc)->uc_mcontext.regs[n])
+#define UC_LR(uc) ((uc)->uc_mcontext.regs[30])
+#endif
 static void on_segv(int sig, siginfo_t *si, void *uc_) {
-    ucontext_t *uc = uc_; u64 pc = uc->uc_mcontext.pc, fa = (u64)si->si_addr;
+    ucontext_t *uc = uc_; u64 pc = UC_PC(uc), fa = (u64)si->si_addr;
     if (in_jit && fa >= (u64)M && fa < (u64)M + 0x100010000ull) {
-        u32 *h = (u32 *)pc; for (int i = 0; i < 8; i++) C.r[i] = (u32)uc->uc_mcontext.regs[19 + i];
+        u32 *h = (u32 *)pc; for (int i = 0; i < 8; i++) C.r[i] = (u32)UC_REG(uc, 19 + i);
         if (h >= cc_base && h < cc_end) for (int i = 0; i < nblk; i++) if (h >= bpool[i].host && h < bpool[i].end) { C.eip = bpool[i].eip; break; }
         cpu_halt("memory fault at %08x in block", (u32)(fa - (u64)M)); siglongjmp(fault_jmp, 1);
     }
@@ -738,7 +747,7 @@ int jit_init(void) {
 #include <sys/time.h>
 #include <ucontext.h>
 static u64 prof[100000]; static volatile int nprof;
-static void on_prof(int s, siginfo_t *i, void *u) { (void)s; (void)i; ucontext_t *uc = u; if (nprof < 100000) { u64 pc = uc->uc_mcontext.pc; if ((u32 *)pc >= cc_base && (u32 *)pc < cc_end) prof[nprof++] = pc; else prof[nprof++] = uc->uc_mcontext.regs[30] ^ (1ull << 63); } }
+static void on_prof(int s, siginfo_t *i, void *u) { (void)s; (void)i; ucontext_t *uc = u; if (nprof < 100000) { u64 pc = UC_PC(uc); if ((u32 *)pc >= cc_base && (u32 *)pc < cc_end) prof[nprof++] = pc; else prof[nprof++] = UC_LR(uc) ^ (1ull << 63); } }
 void jit_prof_start(void) { struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_prof; sa.sa_flags = SA_SIGINFO | SA_RESTART; sigaction(SIGPROF, &sa, NULL); struct itimerval it = { { 0, 1000 }, { 0, 1000 } }; setitimer(ITIMER_PROF, &it, NULL); nprof = 0; }
 static int cmpb(const void *a, const void *b) { const u32 *x = a, *y = b; return x[1] < y[1] ? 1 : x[1] > y[1] ? -1 : 0; }
 void jit_prof_report(void) {
