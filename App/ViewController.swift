@@ -30,6 +30,10 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private var topBar: UIStackView?
     private let audio = AudioOutput()
     private var timer: Timer?
+    /// tick() runs every 0.5s; count ticks so [perf] hits the log file
+    /// every 5s, plus early when fps swings hard (scene changes).
+    private var perfLogTicks = 0
+    private var perfLogLastFps = -1.0
     private var started = false
     private var exitHandled = false
     private var userPaused = false
@@ -1185,6 +1189,19 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 }
             }
             perfLabel.text = " \(text) "
+            // Periodic [perf] line in arctport.log so a shared log shows
+            // how fps/CPU moved across scenes. Game running only: not on
+            // the first-run screen, not while paused/exited/indexing.
+            if !showingFirstRun && !userPaused && emu_exited() == 0
+                && !(progress >= 0 && progress < 100) {
+                perfLogTicks += 1
+                let swung = perfLogLastFps >= 0 && abs(fps - perfLogLastFps) >= 10
+                if perfLogTicks >= 10 || (swung && perfLogTicks >= 4) {
+                    perfLogTicks = 0
+                    perfLogLastFps = fps
+                    ios_log_line(String(format: "[perf] fps=%.1f cpu=%.0f%%", fps, cpu * 100))
+                }
+            }
             if emu_ui_request() != 0 { loadNewestState() }
             // MessageBox texts the game would show on Windows.
             var buf = [CChar](repeating: 0, count: 1024)
