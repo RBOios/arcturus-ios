@@ -40,7 +40,8 @@ final class GamepadManager {
         ("l3", "L3"), ("r3", "R3"), ("menu", "Menu"),
         // Virtual-pad only (no physical button on iOS), listed so the button
         // settings show their assignments like Android does.
-        ("select", "SELECT"), ("s1", "S1"), ("s2", "S2"), ("s3", "S3"), ("s4", "S4"),
+        ("select", "SELECT"), ("start", "START"),
+        ("s1", "S1"), ("s2", "S2"), ("s3", "S3"), ("s4", "S4"),
         ("dpadUp", "십자 위"), ("dpadDown", "십자 아래"),
         ("dpadLeft", "십자 왼쪽"), ("dpadRight", "십자 오른쪽"),
     ]
@@ -59,6 +60,8 @@ final class GamepadManager {
         "l3": PadAction.pad(17), "r3": PadAction.pad(10),
         "menu": PadAction.menu,
         "select": PadAction.ffToggle,
+        /* the on-screen pad's START (Android KEYCODE_BUTTON_START) */
+        "start": PadAction.menu,
         /* the on-screen pad's spare buttons */
         "s1": PadAction.qsave, "s2": PadAction.pad(15),
         "s3": PadAction.pad(16), "s4": PadAction.pad(12),

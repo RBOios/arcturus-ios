@@ -79,11 +79,14 @@ final class Prefs {
             guard ud.object(forKey: "gamepadMap") != nil,
                   var d = ud.dictionary(forKey: "gamepadMap") as? [String: Int]
             else { return GamepadManager.defaultMap }
-            // SELECT and the spare buttons joined the map with the Android
-            // virtual pad; give maps saved before that their defaults once.
-            // (They have no physical button to clear them with, so filling
-            // only missing ones cannot resurrect a cleared assignment.)
-            for id in ["select", "s1", "s2", "s3", "s4"] where d[id] == nil {
+            // SELECT, START and the spare buttons joined the map with the
+            // Android virtual pad; give maps saved before that their
+            // defaults once. (They have no physical button to clear them
+            // with, so filling only missing ones cannot resurrect a
+            // cleared assignment. START was missing from the defaults
+            // until build #28, which left the virtual START dead and the
+            // app menu unreachable, so this also repairs those maps.)
+            for id in ["select", "start", "s1", "s2", "s3", "s4"] where d[id] == nil {
                 d[id] = GamepadManager.defaultMap[id]
             }
             return d

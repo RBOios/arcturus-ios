@@ -199,7 +199,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         perfLabel.backgroundColor = UIColor(white: 0, alpha: 0.35)
         perfLabel.layer.cornerRadius = 6
         perfLabel.clipsToBounds = true
-        perfLabel.isUserInteractionEnabled = false
+        // Long-pressing the readout opens the app menu too: a fallback
+        // route to the settings and log sharing if START ever fails.
+        perfLabel.isUserInteractionEnabled = true
+        perfLabel.addGestureRecognizer(UILongPressGestureRecognizer(
+            target: self, action: #selector(perfLongPressed(_:))))
         perfLabel.text = " fps - · CPU - "
 
         importButton.setTitle("가져오기", for: .normal)
@@ -264,6 +268,10 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     @objc private func toggleLog() { logView.isHidden.toggle() }
+
+    @objc private func perfLongPressed(_ g: UILongPressGestureRecognizer) {
+        if g.state == .began && !showingFirstRun { openMenu() }
+    }
 
     /// Once the game runs, the import/start/log bar goes away (START opens
     /// the menu, log sharing is inside it) and only the small fps/CPU
@@ -345,7 +353,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             if down { firstRunKey(id) }
             return
         }
-        guard let action = prefs.gamepadMap[id] else { return }
+        // START always reaches the menu even if a saved map has no entry
+        // for it (maps saved before it joined the defaults): without it
+        // the settings and log sharing inside the menu are unreachable.
+        guard let action = prefs.gamepadMap[id] ?? (id == "start" ? PadAction.menu : nil)
+        else { return }
         gamepadAction(action, down: down)
     }
 
@@ -498,6 +510,13 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     // MARK: - Menu / slots / settings screens
 
     @objc private func openMenu() {
+        // Present on the next main-runloop turn: START arrives inside the
+        // pad's touchesBegan, and presenting mid-touch can be dropped.
+        DispatchQueue.main.async { [weak self] in self?.presentMenu() }
+    }
+
+    private func presentMenu() {
+        guard presentedViewController == nil, !vpad.isEditing else { return }
         let sheet = UIAlertController(title: "메뉴", message: nil, preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: "빠른 저장 (슬롯 \(prefs.slot))", style: .default) { [weak self] _ in
             self?.saveState(slot: self?.prefs.slot ?? 1)
