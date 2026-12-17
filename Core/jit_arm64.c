@@ -4,6 +4,7 @@
      d8..d15  = x87 physical registers (the stack top is a compile-time constant per block)
      d16..d23 = MMX registers
    Flags: kept in host NZCV; carry polarity tracked at compile time; spilled only when live. */
+#define _XOPEN_SOURCE 600 /* Darwin ucontext.h requires this */
 #include "emu.h"
 #if defined(__aarch64__)
 #include <stdlib.h>
