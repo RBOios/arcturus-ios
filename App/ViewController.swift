@@ -64,10 +64,35 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         get { UserDefaults.standard.string(forKey: "gamePath") }
         set { UserDefaults.standard.set(newValue, forKey: "gamePath") }
     }
-    /// The imported game, if it is still there. The stored path is absolute,
-    /// and a sideload reinstall can move the app container, so fall back to
-    /// the same file name under Documents/GameImport and remember that.
+    /// Folder games are not copied (1.2GB); like the user's other ports
+    /// (twogios/RBOFFios) the picker opens the folder in place
+    /// (asCopy: false) and a security-scoped bookmark keeps access across
+    /// launches. The scoped URL stays open for the whole session.
+    private var scopedGameURL: URL?
+    private var gameFolderBookmark: Data? {
+        get { UserDefaults.standard.data(forKey: "gameFolderBookmark") }
+        set { UserDefaults.standard.set(newValue, forKey: "gameFolderBookmark") }
+    }
+    /// The imported game, if it is still there. A folder game resolves its
+    /// bookmark first (starting scoped access once). Otherwise the stored
+    /// path is absolute, and a sideload reinstall can move the app
+    /// container, so fall back to the same file name under
+    /// Documents/GameImport and remember that.
     private var resolvedGamePath: String? {
+        if let data = gameFolderBookmark {
+            if let scoped = scopedGameURL { return scoped.path }
+            var stale = false
+            if let url = try? URL(resolvingBookmarkData: data, options: [],
+                                  relativeTo: nil, bookmarkDataIsStale: &stale),
+               url.startAccessingSecurityScopedResource(),
+               FileManager.default.fileExists(atPath: url.path) {
+                scopedGameURL = url
+                gamePath = url.path
+                return url.path
+            }
+            // Bookmark dead (folder moved/deleted): fall through to the
+            // stored path, then to the import screen.
+        }
         guard let p = gamePath else { return nil }
         if FileManager.default.fileExists(atPath: p) { return p }
         let candidate = documents.appendingPathComponent("GameImport")
@@ -932,8 +957,35 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         }
     }
 
+    /// Folder and zip need different pickers: mixing .folder into an
+    /// asCopy picker makes folders mere navigation (열기 stays disabled),
+    /// which is the bug the user hit. Folder-only + asCopy: false is how
+    /// twogios (public.folder, Open mode) and RBOFFios (fileImporter
+    /// [.folder]) do it; the folder itself becomes selectable.
     @objc private func importGame() {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip, .folder], asCopy: true)
+        let sheet = UIAlertController(title: "원본 게임 불러오기",
+                                      message: "게임 폴더(ArcExe.exe가 든 곳)나 zip을 고르세요.",
+                                      preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "폴더 고르기", style: .default) { [weak self] _ in
+            self?.pickGameFolder()
+        })
+        sheet.addAction(UIAlertAction(title: "zip 고르기", style: .default) { [weak self] _ in
+            self?.pickGameZip()
+        })
+        sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
+        anchorPopover(sheet)
+        present(sheet, animated: true)
+    }
+
+    private func pickGameFolder() {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
+
+    private func pickGameZip() {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip], asCopy: true)
         picker.delegate = self
         picker.allowsMultipleSelection = false
         present(picker, animated: true)
@@ -956,6 +1008,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let src = urls.first else { return }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue {
+            adoptGameFolder(src)
+            return
+        }
         let dest = documents.appendingPathComponent("GameImport").appendingPathComponent(src.lastPathComponent)
         do {
             try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -963,6 +1020,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 try FileManager.default.removeItem(at: dest)
             }
             try FileManager.default.copyItem(at: src, to: dest)
+            gameFolderBookmark = nil
             gamePath = dest.path
         } catch {
             statusLabel.text = "가져오기 실패: \(error.localizedDescription)"
@@ -972,6 +1030,50 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         }
         refreshStatus()
         // Straight into the game, like Android after picking the folder.
+        if started {
+            restartGame(saveFirst: false)
+        } else {
+            setFirstRun(false)
+            overlayCompact = true
+            refreshOverlay()
+            startGame()
+        }
+    }
+
+    /// Folder picked in place (asCopy: false): keep scoped access open,
+    /// save a bookmark for auto-start, and run from the original folder —
+    /// no 1.2GB copy. Same pattern as twogios/RBOFFios.
+    private func adoptGameFolder(_ src: URL) {
+        // Folders inside our own container (e.g. unzipped under
+        // Documents/GameImport) are not security-scoped; startAccessing
+        // returns false there but plain access works.
+        let scoped = src.startAccessingSecurityScopedResource()
+        let inContainer = src.path.hasPrefix(documents.path)
+        guard scoped || inContainer else {
+            statusLabel.text = "폴더 접근 권한을 얻지 못했어."
+            if showingFirstRun { showOSD("폴더 접근 권한을 얻지 못했어.") }
+            return
+        }
+        let fm = FileManager.default
+        let hasExe = (try? fm.contentsOfDirectory(atPath: src.path))?
+            .contains { $0.lowercased() == "arcexe.exe" } ?? false
+        guard hasExe else {
+            src.stopAccessingSecurityScopedResource()
+            statusLabel.text = "ArcExe.exe가 든 폴더를 골라줘."
+            if showingFirstRun { showOSD("ArcExe.exe가 든 폴더를 골라줘.") }
+            refreshOverlay()
+            return
+        }
+        if let old = scopedGameURL, old != src {
+            old.stopAccessingSecurityScopedResource()
+        }
+        scopedGameURL = src
+        gameFolderBookmark = try? src.bookmarkData(options: [],
+                                                   includingResourceValuesForKeys: nil,
+                                                   relativeTo: nil)
+        gamePath = src.path
+        stage("folder game: \(src.path)")
+        refreshStatus()
         if started {
             restartGame(saveFirst: false)
         } else {
