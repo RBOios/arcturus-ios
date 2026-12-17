@@ -46,6 +46,47 @@ final class Prefs {
     /// Current quick save/load slot, 1...10.
     var slot: Int { get { min(10, max(1, int("slot", 1))) } set { ud.set(newValue, forKey: "slot") } }
 
+    /// Screen orientation: 0 auto, 1 landscape, 2 portrait (Android orient).
+    var orientation: Int {
+        get { let v = int("orientation", 0); return v < 0 || v > 2 ? 0 : v }
+        set { ud.set(newValue, forKey: "orientation") }
+    }
+    /// File name of the user-imported font in Documents/Fonts, if any.
+    var userFontFile: String? {
+        get { ud.string(forKey: "userFontFile") }
+        set { ud.set(newValue, forKey: "userFontFile") }
+    }
+    /// Physical button id -> PadAction. Defaults to the Android mapping.
+    var gamepadMap: [String: Int] {
+        get {
+            guard ud.object(forKey: "gamepadMap") != nil,
+                  let d = ud.dictionary(forKey: "gamepadMap") as? [String: Int]
+            else { return GamepadManager.defaultMap }
+            return d
+        }
+        set { ud.set(newValue, forKey: "gamepadMap") }
+    }
+
+    /// Moved/scaled/hidden virtual-pad controls, one layout per orientation,
+    /// like the Android VPad editor. Entry: dx, dy (fractions of the screen),
+    /// scale, hidden (0/1). Only controls the user changed are stored.
+    func padLayout(portrait: Bool) -> [String: [String: Double]] {
+        let key = portrait ? "padLayoutPortrait" : "padLayoutLandscape"
+        guard let data = ud.data(forKey: key),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: [String: Double]]
+        else { return [:] }
+        return dict
+    }
+    func setPadLayout(portrait: Bool, _ layout: [String: [String: Double]]) {
+        let key = portrait ? "padLayoutPortrait" : "padLayoutLandscape"
+        if layout.isEmpty {
+            ud.removeObject(forKey: key)
+        } else if let data = try? JSONSerialization.data(withJSONObject: layout) {
+            ud.set(data, forKey: key)
+        }
+    }
+
     /// The game's own screen mode, read once at emu_init: changing it needs a restart.
     static let gameResolutions: [(Int, Int)] = [(640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 960)]
     static let gameResolutionNames = ["640x480 (원본)", "800x600", "1024x768", "1280x720 (HD)", "1280x960"]

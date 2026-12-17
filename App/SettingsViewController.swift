@@ -1,10 +1,13 @@
 import UIKit
+import UniformTypeIdentifiers
 
 /// Settings sheet mirroring the Android settings page (the parts that apply on iOS).
 /// Every change writes Prefs and calls onChange so the game screen applies it live;
 /// game resolution is the exception: the core reads it once at init.
-final class SettingsViewController: UIViewController {
+final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
     var onChange: (() -> Void)?
+    /// Opens the virtual-pad layout editor on the game screen.
+    var onEditPad: (() -> Void)?
     private let prefs = Prefs.shared
     private var valueLabels: [String: UILabel] = [:]
 
@@ -52,6 +55,10 @@ final class SettingsViewController: UIViewController {
         stack.addArrangedSubview(segmentedRow("화면 필터",
             items: ["선명하게", "부드럽게"], selected: prefs.filter) { [weak self] i in
             self?.prefs.filter = i; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("화면 방향",
+            items: ["자동", "가로 고정", "세로 고정"], selected: prefs.orientation) { [weak self] i in
+            self?.prefs.orientation = i; self?.changed()
         })
 
         // 게임
@@ -109,6 +116,65 @@ final class SettingsViewController: UIViewController {
             items: ["느리게", "보통", "빠르게"], selected: prefs.cursorSpeed) { [weak self] i in
             self?.prefs.cursorSpeed = i; self?.changed()
         })
+        stack.addArrangedSubview(buttonRow("가상 패드 배치 편집") { [weak self] in
+            self?.onEditPad?()
+        })
+        stack.addArrangedSubview(buttonRow("게임패드 버튼 설정") { [weak self] in
+            self?.navigationController?.pushViewController(
+                GamepadSettingsViewController(), animated: true)
+        })
+
+        // 폰트
+        stack.addArrangedSubview(header("폰트"))
+        stack.addArrangedSubview(buttonRow(fontRowTitle()) { [weak self] in
+            self?.importFont()
+        })
+        stack.addArrangedSubview(buttonRow("폰트 기본으로 되돌리기") { [weak self] in
+            self?.prefs.userFontFile = nil
+            GameFont.shared.refreshUserFont()
+            self?.changed()
+            self?.refreshFontRow()
+        })
+    }
+
+    private var fontButton: UIButton?
+    private func fontRowTitle() -> String {
+        if let f = prefs.userFontFile { return "미니맵 폰트: \(f) (바꾸기)" }
+        return "미니맵 폰트 가져오기 (ttf/otf)"
+    }
+    private func refreshFontRow() { fontButton?.setTitle(fontRowTitle(), for: .normal) }
+
+    private func importFont() {
+        let types = ["ttf", "otf", "ttc"].compactMap { UTType(filenameExtension: $0) }
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: types.isEmpty ? [.data] : types, asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let src = urls.first else { return }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("Fonts")
+        let dest = dir.appendingPathComponent(src.lastPathComponent)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: src, to: dest)
+            prefs.userFontFile = src.lastPathComponent
+            GameFont.shared.refreshUserFont()
+            refreshFontRow()
+            changed()
+        } catch {
+            let alert = UIAlertController(title: "폰트 가져오기 실패",
+                                          message: error.localizedDescription,
+                                          preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "확인", style: .default))
+            present(alert, animated: true)
+        }
     }
 
     @objc private func close() { dismiss(animated: true) }
@@ -154,6 +220,17 @@ final class SettingsViewController: UIViewController {
         s.axis = .horizontal
         s.alignment = .center
         return s
+    }
+
+    private func buttonRow(_ title: String, action: @escaping () -> Void) -> UIView {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.titleLabel?.font = .preferredFont(forTextStyle: .body)
+        b.titleLabel?.numberOfLines = 2
+        b.contentHorizontalAlignment = .left
+        b.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        if title.hasPrefix("미니맵 폰트") { fontButton = b }
+        return b
     }
 
     private func stepperRow(_ title: String, key: String, value: Int, min: Int, max: Int,

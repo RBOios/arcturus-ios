@@ -4,6 +4,7 @@ import UIKit
 /// map the party is on, shrunk, with enterable places (gold), the quest goal (red),
 /// NPCs (cyan) and the party (green arrow). North up, or turning with the camera.
 /// Shows only while the party walks a field map; never takes touches.
+/// Names use the game's glyphs or the user's imported font (GameFont).
 /// The view's frame is the square box itself (set by the view controller).
 final class MiniMapView: UIView {
     var rotate = true { didSet { setNeedsDisplay() } }
@@ -152,7 +153,7 @@ final class MiniMapView: UIView {
 
         ctx.saveGState()
         ctx.clip(to: box)
-        let nameFont = UIFont.boldSystemFont(ofSize: max(11, CGFloat(size) * 0.065))
+        let nameFont = GameFont.shared.uiFont(size: max(11, CGFloat(size) * 0.065))
         for k in marks {
             let ex = (k.x - cx) * sc, ey = -(k.z - cz) * sc
             var x = Float(center.x) + ex * cs - ey * sn
@@ -218,9 +219,27 @@ final class MiniMapView: UIView {
     }
 
     private func drawName(_ t: String, centerX: CGFloat, bottomY: CGFloat, font: UIFont, in box: CGRect) {
+        // The game's own lettering when its glyphs are imported (and no user
+        // font overrides it), drawn with the same dark rim as the text path.
+        let nameColor = UIColor(red: 1, green: 0xe9 / 255, blue: 0xa0 / 255, alpha: 1)
+        if let img = GameFont.shared.nameImage(t, height: font.pointSize * 1.15, color: nameColor) {
+            let size = img.size
+            let lx = max(box.minX + 3 + size.width / 2, min(centerX, box.maxX - 3 - size.width / 2))
+            let ly = max(box.minY + 3 + size.height, bottomY)
+            let origin = CGPoint(x: lx - size.width / 2, y: ly - size.height)
+            if let shadow = GameFont.shared.nameImage(
+                t, height: font.pointSize * 1.15,
+                color: UIColor(red: 0x10 / 255, green: 0x08 / 255, blue: 0x06 / 255, alpha: 0.88)) {
+                for dx in [-1, 1] { for dy in [-1, 1] {
+                    shadow.draw(at: CGPoint(x: origin.x + CGFloat(dx), y: origin.y + CGFloat(dy)))
+                } }
+            }
+            img.draw(at: origin)
+            return
+        }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: UIColor(red: 1, green: 0xe9 / 255, blue: 0xa0 / 255, alpha: 1),
+            .foregroundColor: nameColor,
         ]
         let size = (t as NSString).size(withAttributes: attrs)
         // Names stay inside the frame.

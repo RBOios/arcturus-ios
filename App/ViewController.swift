@@ -1,10 +1,14 @@
 import UIKit
 import UniformTypeIdentifiers
+import Darwin
 
-/// Milestone 3 screen: GLView shows the game, AVAudioEngine plays the sound, and the
+/// Milestone 4 screen: GLView shows the game, AVAudioEngine plays the sound, and the
 /// core's frontend features are wired up: touch mouse, analog sticks, save-state
 /// slots, minimap overlay, settings (Prefs), fast-forward and the remaining pad
-/// buttons. Status/perf/log live in a slim overlay; the log is hidden until toggled.
+/// buttons. On top of that: a virtual-pad layout editor (move/scale/hide per
+/// orientation), physical gamepad input with remapping, screen orientation lock,
+/// game/user fonts for minimap names, and restart/quit in the menu.
+/// Status/perf/log live in a slim overlay; the log is hidden until toggled.
 final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private let prefs = Prefs.shared
     private let glView = GLView()
@@ -39,6 +43,21 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private var ffButton: UIButton!, mouseButton: UIButton!
     private var leftStickValue: (Float, Float) = (0, 0)
     private var rightStickValue: (Float, Float) = (0, 0)
+    private var physicalStickValue: (Float, Float, Float, Float) = (0, 0, 0, 0)
+
+    // Virtual-pad layout editor state.
+    private var padItems: [(id: String, view: UIView)] = []
+    private var baseFrames: [String: CGRect] = [:]
+    private var editingPad = false
+    private var selectedPadId: String?
+    private var dragTouch: UITouch?
+    private var dragOffset = CGPoint.zero
+    private var editBar: UIStackView?
+    private var editNameLabel: UILabel?
+    private var editHideButton: UIButton?
+
+    private var restarting = false
+    private var forceLoadAuto = false
 
     private let stateQueue = DispatchQueue(label: "arct.state")
     private var osdFade: DispatchWorkItem?
@@ -84,7 +103,12 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         view.addSubview(minimap)
         buildTopBar()
         buildPad()
+        buildEditBar()
         buildOSD()
+        GameFont.shared.registerBundled()
+        GameFont.shared.loadCached()
+        GameFont.shared.refreshUserFont()
+        wireGamepad()
         applySettings()
         refreshStatus()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
@@ -99,6 +123,25 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         super.viewDidLayoutSubviews()
         layoutPad()
         layoutMinimap()
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        switch prefs.orientation {
+        case 1: return .landscape
+        case 2: return .portrait
+        default: return [.portrait, .landscapeLeft, .landscapeRight]
+        }
+    }
+
+    private func applyOrientation() {
+        guard view.window != nil else { return }
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            view.window?.windowScene?.requestGeometryUpdate(
+                .iOS(interfaceOrientations: supportedInterfaceOrientations))
+        } else {
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
     }
 
     // MARK: - Overlay
@@ -241,7 +284,13 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         dpadView.isMultipleTouchEnabled = true
         padContainer.addSubview(dpadView)
         dpadButtons = [padButton("↑", 0), padButton("←", 1), padButton("→", 2), padButton("↓", 3)]
-        for b in dpadButtons { dpadView.addSubview(b) }
+        for b in dpadButtons {
+            // Scale with the d-pad when the layout editor resizes it.
+            b.autoresizingMask = [.flexibleWidth, .flexibleHeight,
+                                  .flexibleLeftMargin, .flexibleRightMargin,
+                                  .flexibleTopMargin, .flexibleBottomMargin]
+            dpadView.addSubview(b)
+        }
 
         leftStickView.deadZone = 0.2
         leftStickView.onChange = { [weak self] x, y in
@@ -272,10 +321,31 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         mouseButton = toggleButton("마우스", action: #selector(toggleMouse))
         extraButtons += [ffButton, mouseButton]
         for b in extraButtons { padContainer.addSubview(b) }
+
+        // Registry for the layout editor: the d-pad and the left stick share
+        // one slot ("left"), as only one of them shows at a time.
+        padItems = [("left", dpadView), ("left", leftStickView),
+                    ("rightStick", rightStickView),
+                    ("ok", okButton), ("cancel", cancelButton),
+                    ("camL", camLButton), ("camR", camRButton)]
+        padItems += topRowButtons.enumerated().map { (id: "top\($0.offset)", view: $0.element as UIView) }
+        padItems += extraButtons.enumerated().map { (id: "extra\($0.offset)", view: $0.element as UIView) }
     }
 
+    private static let padNames: [String: String] = [
+        "left": "십자키/왼쪽 스틱", "rightStick": "오른쪽 스틱",
+        "ok": "결정", "cancel": "취소", "camL": "카메라 ◀", "camR": "카메라 ▶",
+        "top0": "ESC", "top1": "Space", "top2": "F1", "top3": "클릭", "top4": "우클릭",
+        "extra0": "캠↑", "extra1": "캠↓", "extra2": "일기", "extra3": "지도",
+        "extra4": "목표-", "extra5": "목표+", "extra6": "배속", "extra7": "마우스",
+    ]
+
     private func sendSticks() {
-        emu_pad_sticks(leftStickValue.0, leftStickValue.1, rightStickValue.0, rightStickValue.1)
+        func clamp(_ v: Float) -> Float { min(1, max(-1, v)) }
+        emu_pad_sticks(clamp(leftStickValue.0 + physicalStickValue.0),
+                       clamp(leftStickValue.1 + physicalStickValue.1),
+                       clamp(rightStickValue.0 + physicalStickValue.2),
+                       clamp(rightStickValue.1 + physicalStickValue.3))
     }
 
     @objc private func toggleFF() {
@@ -365,6 +435,39 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             b.titleLabel?.font = .systemFont(ofSize: 13 * f, weight: .semibold)
             y += pillH + 6
         }
+
+        for item in padItems { baseFrames[item.id] = item.view.frame }
+        applyPadLayout()
+    }
+
+    /// The base layout with the user's editor changes on top (offset as a
+    /// fraction of the screen, scale about the centre, hidden flag), kept
+    /// on screen. One stored layout per orientation, like Android.
+    private func applyPadLayout() {
+        let portrait = view.bounds.height > view.bounds.width
+        let layout = prefs.padLayout(portrait: portrait)
+        for item in padItems {
+            guard let base = baseFrames[item.id] else { continue }
+            let entry = layout[item.id] ?? [:]
+            let scale = CGFloat(min(2, max(0.5, entry["scale"] ?? 1)))
+            let dx = CGFloat(entry["dx"] ?? 0) * view.bounds.width
+            let dy = CGFloat(entry["dy"] ?? 0) * view.bounds.height
+            let hiddenByUser = (entry["hidden"] ?? 0) != 0
+            var frame = CGRect(x: 0, y: 0,
+                               width: base.width * scale, height: base.height * scale)
+            frame.origin.x = base.midX + dx - frame.width / 2
+            frame.origin.y = base.midY + dy - frame.height / 2
+            frame.origin.x = min(max(0, frame.origin.x), max(0, view.bounds.width - frame.width))
+            frame.origin.y = min(max(0, frame.origin.y), max(0, view.bounds.height - frame.height))
+            item.view.frame = frame
+            if let b = item.view as? UIButton { b.layer.cornerRadius = frame.height / 2 }
+            let modeHidden = item.id == "left" &&
+                ((item.view === dpadView && prefs.leftStick) ||
+                 (item.view === leftStickView && !prefs.leftStick))
+            item.view.isHidden = modeHidden || (hiddenByUser && !editingPad)
+            item.view.alpha = editingPad && hiddenByUser ? 0.35 : 1
+        }
+        refreshPadSelection()
     }
 
     private func layoutMinimap() {
@@ -384,10 +487,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         glView.gameSize = CGSize(width: gameW, height: gameH)
         minimap.isHidden = !prefs.minimap
         minimap.rotate = prefs.minimapRotate == 1
-        padContainer.alpha = CGFloat(prefs.padOpacity) / 100
-        padContainer.isHidden = !prefs.padVisible
-        dpadView.isHidden = prefs.leftStick
-        leftStickView.isHidden = !prefs.leftStick
+        minimap.setNeedsDisplay()
+        padContainer.alpha = editingPad ? 1 : CGFloat(prefs.padOpacity) / 100
+        padContainer.isHidden = !prefs.padVisible && !editingPad
+        applyPadLayout()
+        applyOrientation()
         if !prefs.leftStick && leftStickValue != (0, 0) {
             // Don't leave the left stick stuck when it is swapped for the d-pad.
             leftStickValue = (0, 0); sendSticks()
@@ -434,6 +538,15 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         sheet.addAction(UIAlertAction(title: "설정", style: .default) { [weak self] _ in
             self?.openSettings()
         })
+        sheet.addAction(UIAlertAction(title: "가상 패드 배치 편집", style: .default) { [weak self] _ in
+            self?.startPadEdit()
+        })
+        sheet.addAction(UIAlertAction(title: "게임 재시작", style: .default) { [weak self] _ in
+            self?.confirmRestart()
+        })
+        sheet.addAction(UIAlertAction(title: "앱 종료", style: .destructive) { [weak self] _ in
+            self?.confirmQuit()
+        })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         sheet.popoverPresentationController?.sourceView = menuButton
         sheet.popoverPresentationController?.sourceRect = menuButton.bounds
@@ -443,6 +556,9 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private func openSettings() {
         let vc = SettingsViewController()
         vc.onChange = { [weak self] in self?.applySettings() }
+        vc.onEditPad = { [weak self] in
+            self?.dismiss(animated: true) { self?.startPadEdit() }
+        }
         present(UINavigationController(rootViewController: vc), animated: true)
     }
 
@@ -453,6 +569,277 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         vc.onSave = { [weak self] slot in self?.saveState(slot: slot) }
         vc.onLoad = { [weak self] slot in self?.loadState(slot: slot) }
         present(UINavigationController(rootViewController: vc), animated: true)
+    }
+
+
+    // MARK: - Virtual-pad layout editor
+
+    private func buildEditBar() {
+        let name = UILabel()
+        name.font = .systemFont(ofSize: 14, weight: .semibold)
+        name.textColor = .white
+        name.text = "버튼을 눌러 선택"
+        editNameLabel = name
+        func tool(_ title: String, _ action: Selector) -> UIButton {
+            let b = UIButton(type: .system)
+            b.setTitle(title, for: .normal)
+            b.setTitleColor(.white, for: .normal)
+            b.backgroundColor = UIColor(white: 1, alpha: 0.2)
+            b.layer.cornerRadius = 8
+            b.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+            b.addTarget(self, action: action, for: .touchUpInside)
+            return b
+        }
+        let hide = tool("숨기기", #selector(editToggleHidden))
+        editHideButton = hide
+        let tools = UIStackView(arrangedSubviews: [
+            tool("작게", #selector(editSmaller)),
+            tool("크게", #selector(editBigger)),
+            hide,
+            tool("모두 처음대로", #selector(editReset)),
+            tool("완료", #selector(editDone)),
+        ])
+        tools.axis = .horizontal
+        tools.spacing = 8
+        tools.alignment = .center
+        let bar = UIStackView(arrangedSubviews: [name, tools])
+        bar.axis = .vertical
+        bar.spacing = 6
+        bar.alignment = .center
+        bar.backgroundColor = UIColor(white: 0, alpha: 0.6)
+        bar.isLayoutMarginsRelativeArrangement = true
+        bar.layoutMargins = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        bar.layer.cornerRadius = 12
+        bar.clipsToBounds = true
+        bar.isHidden = true
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bar)
+        editBar = bar
+        NSLayoutConstraint.activate([
+            bar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            bar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 56),
+            bar.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.96),
+        ])
+    }
+
+    private func startPadEdit() {
+        guard !editingPad else { return }
+        editingPad = true
+        selectedPadId = nil
+        if started { emu_pad_release() }
+        padContainer.isUserInteractionEnabled = false
+        editBar?.isHidden = false
+        applySettings()
+        refreshPadSelection()
+        showOSD("배치 편집: 드래그로 이동, 버튼으로 크기·숨기기")
+    }
+
+    @objc private func editDone() {
+        editingPad = false
+        selectedPadId = nil
+        dragTouch = nil
+        padContainer.isUserInteractionEnabled = true
+        editBar?.isHidden = true
+        applySettings()
+    }
+
+    private var padPortrait: Bool { view.bounds.height > view.bounds.width }
+
+    private func updatePadEntry(_ id: String, _ change: (inout [String: Double]) -> Void) {
+        var layout = prefs.padLayout(portrait: padPortrait)
+        var entry = layout[id] ?? [:]
+        change(&entry)
+        // Drop entries that are back to the default.
+        let isDefault = (entry["dx"] ?? 0) == 0 && (entry["dy"] ?? 0) == 0 &&
+            (entry["scale"] ?? 1) == 1 && (entry["hidden"] ?? 0) == 0
+        if isDefault { layout.removeValue(forKey: id) } else { layout[id] = entry }
+        prefs.setPadLayout(portrait: padPortrait, layout)
+        applyPadLayout()
+        refreshPadSelection()
+    }
+
+    @objc private func editSmaller() {
+        guard let id = selectedPadId else { return }
+        updatePadEntry(id) { $0["scale"] = max(0.5, ($0["scale"] ?? 1) - 0.1) }
+    }
+    @objc private func editBigger() {
+        guard let id = selectedPadId else { return }
+        updatePadEntry(id) { $0["scale"] = min(2, ($0["scale"] ?? 1) + 0.1) }
+    }
+    @objc private func editToggleHidden() {
+        guard let id = selectedPadId else { return }
+        updatePadEntry(id) { $0["hidden"] = ($0["hidden"] ?? 0) == 0 ? 1 : 0 }
+    }
+    @objc private func editReset() {
+        prefs.setPadLayout(portrait: padPortrait, [:])
+        applyPadLayout()
+        refreshPadSelection()
+        showOSD("배치를 처음대로 되돌렸어")
+    }
+
+    private func refreshPadSelection() {
+        for item in padItems {
+            let selected = editingPad && item.id == selectedPadId
+            item.view.layer.borderColor = selected
+                ? UIColor(red: 0.96, green: 0.79, blue: 0.38, alpha: 1).cgColor
+                : UIColor(white: 1, alpha: 0.35).cgColor
+            item.view.layer.borderWidth = selected ? 3 : (item.view is UIButton ? 1 : 0)
+        }
+        if editingPad {
+            if let id = selectedPadId {
+                editNameLabel?.text = ViewController.padNames[id] ?? id
+                let hidden = (prefs.padLayout(portrait: padPortrait)[id]?["hidden"] ?? 0) != 0
+                editHideButton?.setTitle(hidden ? "보이기" : "숨기기", for: .normal)
+            } else {
+                editNameLabel?.text = "버튼을 눌러 선택"
+                editHideButton?.setTitle("숨기기", for: .normal)
+            }
+        }
+    }
+
+    private func padItemAt(_ point: CGPoint) -> String? {
+        for item in padItems.reversed() where !item.view.isHidden {
+            if item.view.frame.insetBy(dx: -6, dy: -6).contains(point) { return item.id }
+        }
+        return nil
+    }
+
+    // MARK: - Physical gamepad
+
+    private func wireGamepad() {
+        let manager = GamepadManager.shared
+        manager.onAction = { [weak self] action, down in self?.gamepadAction(action, down: down) }
+        manager.onSticks = { [weak self] lx, ly, rx, ry in
+            guard let self else { return }
+            self.physicalStickValue = (lx, ly, rx, ry)
+            if self.started { self.sendSticks() }
+        }
+        manager.onConnectionChange = { [weak self] connected in
+            guard let self else { return }
+            if connected {
+                self.showOSD("게임패드 연결됨: \(GamepadManager.shared.controllerName ?? "")")
+            } else {
+                if self.started { emu_pad_release() }
+                self.showOSD("게임패드 연결 해제")
+            }
+        }
+        manager.start()
+    }
+
+    private func gamepadAction(_ action: Int, down: Bool) {
+        if action >= 100 {
+            if started { emu_pad_button(Int32(action - 100), down ? 1 : 0) }
+            return
+        }
+        guard down else { return }
+        switch action {
+        case PadAction.ff: toggleFF()
+        case PadAction.qsave: saveState(slot: prefs.slot)
+        case PadAction.qload: loadState(slot: prefs.slot)
+        case PadAction.slotPrev:
+            prefs.slot = prefs.slot <= 1 ? 10 : prefs.slot - 1
+            showOSD("저장 슬롯 \(prefs.slot)")
+        case PadAction.slotNext:
+            prefs.slot = prefs.slot >= 10 ? 1 : prefs.slot + 1
+            showOSD("저장 슬롯 \(prefs.slot)")
+        case PadAction.menu:
+            if presentedViewController == nil && !editingPad { openMenu() }
+        case PadAction.mouse: toggleMouse()
+        case PadAction.minimap:
+            prefs.minimap.toggle()
+            applySettings()
+            showOSD(prefs.minimap ? "미니맵: 켜짐" : "미니맵: 꺼짐")
+        default: break
+        }
+    }
+
+    // MARK: - Restart / quit
+    // The core supports shutdown + re-init in-process (emu_init reuses the
+    // guest memory reservation), so restart does not need a process relaunch
+    // like Android's. Quit follows Android: optional auto-save, then exit.
+
+    private func confirmRestart() {
+        guard started else { showOSD("게임이 실행 중이 아니야"); return }
+        let sheet = UIAlertController(title: "게임을 다시 시작할까요?", message: nil,
+                                      preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "상태 저장하고 재시작 (이어하기)", style: .default) { [weak self] _ in
+            self?.restartGame(saveFirst: true)
+        })
+        sheet.addAction(UIAlertAction(title: "상태 저장 없이 재시작 (타이틀부터)", style: .default) { [weak self] _ in
+            self?.restartGame(saveFirst: false)
+        })
+        sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = menuButton
+        sheet.popoverPresentationController?.sourceRect = menuButton.bounds
+        present(sheet, animated: true)
+    }
+
+    private func restartGame(saveFirst: Bool) {
+        guard started, !restarting else { return }
+        restarting = true
+        statusLabel.text = "재시작 중…"
+        emu_pad_release()
+        let auto = autoURL
+        stateQueue.async { [weak self] in
+            if saveFirst {
+                try? FileManager.default.createDirectory(
+                    at: auto.deletingLastPathComponent(), withIntermediateDirectories: true)
+                _ = emu_state_save(auto.path)
+            }
+            emu_shutdown()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.audio.stop()
+                emu_view_reset()
+                self.started = false
+                self.exitHandled = false
+                self.userPaused = false
+                self.ffOn = false
+                self.leftStickValue = (0, 0)
+                self.rightStickValue = (0, 0)
+                self.physicalStickValue = (0, 0, 0, 0)
+                self.restarting = false
+                if saveFirst {
+                    self.forceLoadAuto = true
+                } else {
+                    try? FileManager.default.removeItem(at: auto)
+                }
+                self.refreshStatus()
+                self.startGame()
+            }
+        }
+    }
+
+    private func confirmQuit() {
+        let sheet = UIAlertController(title: "앱을 종료할까요?", message: nil,
+                                      preferredStyle: .actionSheet)
+        if started && prefs.autoResume {
+            sheet.addAction(UIAlertAction(title: "상태 저장하고 종료 (다음에 이어하기)", style: .default) { [weak self] _ in
+                self?.quitApp(saveFirst: true)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "상태 저장 없이 종료", style: .destructive) { [weak self] _ in
+            self?.quitApp(saveFirst: false)
+        })
+        sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = menuButton
+        sheet.popoverPresentationController?.sourceRect = menuButton.bounds
+        present(sheet, animated: true)
+    }
+
+    private func quitApp(saveFirst: Bool) {
+        guard started else { exit(0) }
+        emu_pad_release()
+        let auto = autoURL
+        stateQueue.async {
+            if saveFirst && emu_exited() == 0 {
+                try? FileManager.default.createDirectory(
+                    at: auto.deletingLastPathComponent(), withIntermediateDirectories: true)
+                _ = emu_state_save(auto.path)
+            }
+            emu_shutdown()
+            DispatchQueue.main.async { exit(0) }
+        }
     }
 
     // MARK: - State save/load
@@ -501,7 +888,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         if prefs.autoResume { saveAuto() }
         emu_set_pause(1)
         emu_pad_release()
-        leftStickValue = (0, 0); rightStickValue = (0, 0)
+        leftStickValue = (0, 0); rightStickValue = (0, 0); physicalStickValue = (0, 0, 0, 0)
     }
 
     @objc private func didBecomeActive() {
@@ -528,6 +915,20 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if editingPad {
+            guard dragTouch == nil, let touch = touches.first else { return }
+            let point = touch.location(in: view)
+            if let bar = editBar, bar.frame.contains(point) { return }
+            if let id = padItemAt(point) {
+                selectedPadId = id
+                dragTouch = touch
+                if let frame = padItems.first(where: { $0.id == id && !$0.view.isHidden })?.view.frame {
+                    dragOffset = CGPoint(x: point.x - frame.midX, y: point.y - frame.midY)
+                }
+                refreshPadSelection()
+            }
+            return
+        }
         guard started else { return }
         for touch in touches {
             let p = touch.location(in: view)
@@ -551,11 +952,26 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if editingPad {
+            guard let t = dragTouch, touches.contains(t), let id = selectedPadId,
+                  let base = baseFrames[id] else { return }
+            let point = t.location(in: view)
+            let center = CGPoint(x: point.x - dragOffset.x, y: point.y - dragOffset.y)
+            updatePadEntry(id) { entry in
+                entry["dx"] = Double((center.x - base.midX) / view.bounds.width)
+                entry["dy"] = Double((center.y - base.midY) / view.bounds.height)
+            }
+            return
+        }
         guard started, let t = primaryTouch, touches.contains(t) else { return }
         mouseAbs(t.location(in: view))
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if editingPad {
+            if let t = dragTouch, touches.contains(t) { dragTouch = nil }
+            return
+        }
         guard let t = primaryTouch, touches.contains(t) else { return }
         primaryTouch = nil
         if touchRight {
@@ -569,6 +985,10 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if editingPad {
+            if let t = dragTouch, touches.contains(t) { dragTouch = nil }
+            return
+        }
         guard let t = primaryTouch, touches.contains(t) else { return }
         primaryTouch = nil
         pressWork?.cancel()
@@ -647,11 +1067,16 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 emu_build_index()
             }
             emu_start()
+            GameFont.shared.importFromGame { [weak self] in
+                self?.minimap.setNeedsDisplay()
+            }
             DispatchQueue.main.async {
                 self.audio.start()
                 if self.prefs.mouseMode { emu_mouse_enable(1) }
                 // Auto-resume: pick up where the last session left off.
-                if self.prefs.autoResume && FileManager.default.fileExists(atPath: self.autoURL.path) {
+                let loadAuto = self.prefs.autoResume || self.forceLoadAuto
+                self.forceLoadAuto = false
+                if loadAuto && FileManager.default.fileExists(atPath: self.autoURL.path) {
                     let url = self.autoURL
                     self.stateQueue.async {
                         let loaded = emu_state_load(url.path) != 0

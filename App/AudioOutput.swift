@@ -68,6 +68,20 @@ final class AudioOutput {
             name: AVAudioSession.interruptionNotification, object: session)
     }
 
+    /// Stops pulling from the core (game restart / quit). start() can be
+    /// called again afterwards.
+    func stop() {
+        guard started else { return }
+        started = false
+        engine.stop()
+        if let node {
+            engine.detach(node)
+            self.node = nil
+        }
+        NotificationCenter.default.removeObserver(
+            self, name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
     @objc private func handleInterruption(_ note: Notification) {
         guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
