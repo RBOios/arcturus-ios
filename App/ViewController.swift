@@ -82,6 +82,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        ios_log_set_file(documents.appendingPathComponent("arctport.log").path)
         stage("viewDidLoad")
         view.backgroundColor = .black
         view.isMultipleTouchEnabled = true
@@ -556,6 +557,9 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         sheet.addAction(UIAlertAction(title: "게임 재시작", style: .default) { [weak self] _ in
             self?.confirmRestart()
         })
+        sheet.addAction(UIAlertAction(title: "로그 공유", style: .default) { [weak self] _ in
+            self?.shareLog()
+        })
         sheet.addAction(UIAlertAction(title: "앱 종료", style: .destructive) { [weak self] _ in
             self?.confirmQuit()
         })
@@ -563,6 +567,15 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         sheet.popoverPresentationController?.sourceView = menuButton
         sheet.popoverPresentationController?.sourceRect = menuButton.bounds
         present(sheet, animated: true)
+    }
+
+    private func shareLog() {
+        let url = documents.appendingPathComponent("arctport.log")
+        stage("share log")
+        let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        vc.popoverPresentationController?.sourceView = menuButton
+        vc.popoverPresentationController?.sourceRect = menuButton.bounds
+        present(vc, animated: true)
     }
 
     private func openSettings() {
@@ -885,6 +898,24 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         }
     }
 
+    /// Game-over menu "last place" with no in-game save: load the app's newest state.
+    private func loadNewestState() {
+        var best: (URL, Date)?
+        for slot in 1...10 {
+            let url = slotURL(slot)
+            if let d = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+               best == nil || d > best!.1 { best = (url, d) }
+        }
+        if let d = (try? FileManager.default.attributesOfItem(atPath: autoURL.path))?[.modificationDate] as? Date,
+           best == nil || d > best!.1 { best = (autoURL, d) }
+        guard let url = best?.0 else { showOSD("불러올 저장이 없습니다"); return }
+        stage("ui_request: load newest \(url.lastPathComponent)")
+        stateQueue.async { [weak self] in
+            let ok = emu_state_load(url.path) != 0
+            DispatchQueue.main.async { self?.showOSD(ok ? "마지막 장소를 불러왔습니다" : "불러오기 실패") }
+        }
+    }
+
     private func saveAuto() {
         let url = autoURL
         stateQueue.async {
@@ -1047,7 +1078,9 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     @objc private func startGame() {
-        guard let path = gamePath, !started else { return }
+        stage("start tapped")
+        guard let path = gamePath, !started else { stage("start ignored (no path or already started)"); return }
+        stage("start: \(path)")
         started = true
         startButton.isEnabled = false
         importButton.isEnabled = false
@@ -1059,10 +1092,13 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         glView.gameSize = CGSize(width: gameW, height: gameH)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            self.stage("emu_set_game_size \(res.0)x\(res.1), talk \(self.prefs.talkRange)")
             emu_set_game_size(Int32(res.0), Int32(res.1))
             emu_set_talk_range(Int32(self.prefs.talkRange))
             var err = [CChar](repeating: 0, count: 512)
+            self.stage("ios_emu_init...")
             let ok = ios_emu_init(path, saveDir, &err, 512)
+            self.stage("ios_emu_init -> \(ok)")
             DispatchQueue.main.async {
                 if ok == 0 {
                     self.statusLabel.text = "초기화 실패: \(String(cString: err))"
@@ -1076,17 +1112,23 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             }
             if ok == 0 { return }
             if emu_need_index() != 0 {
+                self.stage("building zip index...")
                 DispatchQueue.main.async { self.statusLabel.text = "첫 실행 색인 만드는 중…" }
                 emu_build_index()
+                self.stage("zip index done")
             }
+            self.stage("emu_start...")
             emu_start()
+            self.stage("emu_start returned")
             GameFont.shared.importFromGame { [weak self] in
                 self?.minimap.setNeedsDisplay()
             }
             DispatchQueue.main.async {
+                self.stage("core running: minimap on, audio start")
                 self.minimap.coreRunning = true
                 self.logView.isHidden = true
                 self.audio.start()
+                self.stage("audio started")
                 if self.prefs.mouseMode { emu_mouse_enable(1) }
                 // Auto-resume: pick up where the last session left off.
                 let loadAuto = self.prefs.autoResume || self.forceLoadAuto
@@ -1124,6 +1166,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 }
             }
             perfLabel.text = text
+            if emu_ui_request() != 0 { loadNewestState() }
             // MessageBox texts the game would show on Windows.
             var buf = [CChar](repeating: 0, count: 1024)
             if emu_message(&buf, Int32(buf.count)) != 0 {
