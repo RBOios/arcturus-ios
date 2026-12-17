@@ -144,16 +144,63 @@ static Entry *src_entry(const char *rel) {
     return e;
 }
 
+
+/* Negative cache: the game probes hundreds of missing files per session;
+   each miss costs an overlay stat + linear entry scan + directory scan.
+   Entries expire after 5s and are dropped when a file is created or
+   removed through the VFS, so saves appearing later are never hidden.
+   Also used to log each missing path only once. */
+#define NEG_BUCKETS 1024
+#define NEG_TTL_MS 5000
+typedef struct Neg { char *rel; u64 at; int logged; struct Neg *next; } Neg;
+static Neg *neg_tab[NEG_BUCKETS];
+static pthread_mutex_t neg_mx = PTHREAD_MUTEX_INITIALIZER;
+static unsigned neg_hash(const char *s) { unsigned h = 2166136261u; while (*s) h = (h ^ (u8)*s++) * 16777619u; return h & (NEG_BUCKETS - 1); }
+static Neg *neg_find(const char *rel, int create) {
+    Neg **pp = &neg_tab[neg_hash(rel)];
+    for (Neg *n = *pp; n; n = n->next) if (!strcmp(n->rel, rel)) return n;
+    if (!create) return NULL;
+    Neg *n = calloc(1, sizeof *n); n->rel = strdup(rel); n->next = *pp; *pp = n; return n;
+}
+static int neg_hit(const char *rel) {
+    pthread_mutex_lock(&neg_mx);
+    Neg *n = neg_find(rel, 0);
+    int hit = n && host_ms() - n->at < NEG_TTL_MS;
+    pthread_mutex_unlock(&neg_mx);
+    return hit;
+}
+static void neg_add(const char *rel) {
+    pthread_mutex_lock(&neg_mx);
+    neg_find(rel, 1)->at = host_ms();
+    pthread_mutex_unlock(&neg_mx);
+}
+static void neg_drop(const char *rel) {
+    pthread_mutex_lock(&neg_mx);
+    Neg *n = neg_find(rel, 0);
+    if (n) n->at = 0;
+    pthread_mutex_unlock(&neg_mx);
+}
+int vfs_notfound_first(const char *rel) {
+    pthread_mutex_lock(&neg_mx);
+    Neg *n = neg_find(rel, 1);
+    int first = !n->logged;
+    n->logged = 1;
+    pthread_mutex_unlock(&neg_mx);
+    return first;
+}
+
 int vfs_stat(const char *rel, u32 *size) {
     char hp[1200]; overlay_path(rel, hp, sizeof hp);
     struct stat st;
     if (size) *size = 0;
     if (!stat(hp, &st)) { if (S_ISDIR(st.st_mode)) return 2; if (size) *size = (u32)st.st_size; return 1; }
+    if (neg_hit(rel)) return 0;
     Entry *e = src_entry(rel);
     if (e) { if (size) *size = e->usize; return 1; }
     char full[1024]; snprintf(full, sizeof full, "%s%s%s", root_prefix, rel, *rel ? "/" : "");
     size_t l = strlen(full);
     for (int i = 0; i < nents; i++) if (!strncmp(ents[i].name, full, l)) return 2;
+    neg_add(rel);
     return 0;
 }
 
@@ -294,6 +341,7 @@ int vfs_stream(const char *rel, int (*sink)(void *, const u8 *, int), void *ud) 
     fclose(f); return 1;
 }
 static int materialize(const char *rel, char *hp, int hl, int trunc) {
+    neg_drop(rel);
     overlay_path(rel, hp, hl);
     struct stat st; int have = !stat(hp, &st);
     if (have && !trunc) return 1;
@@ -326,6 +374,7 @@ int vfs_remove(const char *rel) {
     overlay_path(rel, hp, sizeof hp); remove(hp);
     char full[1024]; snprintf(full, sizeof full, "%s%s", root_prefix, rel);
     if (find_entry(full)) { char m[1200]; del_marker(rel, m, sizeof m); mkdirs_for(m); FILE *f = fopen(m, "wb"); if (f) fclose(f); }
+    neg_drop(rel);
     return 1;
 }
 

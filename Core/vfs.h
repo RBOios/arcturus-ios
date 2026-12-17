@@ -13,6 +13,7 @@ void   vfs_close(VFile *f);
 int    vfs_write_at(const char *rel, u32 pos, const u8 *data, u32 n, int truncate_first);
 int    vfs_set_size(const char *rel, u32 size);
 int    vfs_remove(const char *rel);
+int    vfs_notfound_first(const char *rel);   /* 1 the first time a missing path is reported (log dedup) */
 int    vfs_stream(const char *rel, int (*sink)(void *ud, const u8 *d, int n), void *ud);   /* sink returns 0 to stop */
 extern const char *const vfs_exe_names[];
 int    vfs_load(const char *rel, u8 **data, u32 *size);

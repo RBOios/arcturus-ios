@@ -1,5 +1,6 @@
 /* x86 interpreter (reference engine; the ARM64 JIT falls back to it for rare instructions) */
 #include "emu.h"
+#include "x86dec.h"
 #include <math.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -47,6 +48,7 @@ void mem_fault(u32 addr, int write) {
 }
 
 void cpu_init(void) {
+    ir_flush();
     for (int i = 0; i < 256; i++) { int p = 0; for (int b = 0; b < 8; b++) p ^= (i >> b) & 1; parity_tab[i] = p ? 0 : F_PF; }
     memset(&C, 0, sizeof C);
     C.flags = 0x202;
@@ -78,7 +80,7 @@ static inline u8 f8(void) { return rd8(C.eip++); }
 static inline u16 f16(void) { u16 v = rd16(C.eip); C.eip += 2; return v; }
 static inline u32 f32(void) { u32 v = rd32(C.eip); C.eip += 4; return v; }
 
-static void decode_modrm(void) {
+static inline __attribute__((always_inline)) void decode_modrm(void) {
     modrm = f8(); mod_ = modrm >> 6; reg_ = (modrm >> 3) & 7; rm_ = modrm & 7;
     if (mod_ == 3) return;
     u32 a;
@@ -102,9 +104,10 @@ static inline void setr16(int r, u16 v) { R[r] = (R[r] & 0xffff0000u) | v; }
 static inline u8 rm8(void) { return mod_ == 3 ? getr8(rm_) : rd8(ea); }
 static inline u16 rm16(void) { return mod_ == 3 ? getr16(rm_) : rd16(ea); }
 static inline u32 rm32(void) { return mod_ == 3 ? R[rm_] : rd32(ea); }
-static inline void wrm8(u8 v) { if (mod_ == 3) setr8(rm_, v); else wr8(ea, v); }
-static inline void wrm16(u16 v) { if (mod_ == 3) setr16(rm_, v); else wr16(ea, v); }
-static inline void wrm32(u32 v) { if (mod_ == 3) R[rm_] = v; else wr32(ea, v); }
+static u32 ir_wlo, ir_whi; static int ir_dirty;   /* IR block self-modify watch */
+static inline void wrm8(u8 v) { if (mod_ == 3) setr8(rm_, v); else { wr8(ea, v); if (ea >= ir_wlo && ea < ir_whi) ir_dirty = 1; } }
+static inline void wrm16(u16 v) { if (mod_ == 3) setr16(rm_, v); else { wr16(ea, v); if (ea >= ir_wlo && ea < ir_whi) ir_dirty = 1; } }
+static inline void wrm32(u32 v) { if (mod_ == 3) R[rm_] = v; else { wr32(ea, v); if (ea >= ir_wlo && ea < ir_whi) ir_dirty = 1; } }
 /* operand-size generic (16/32) */
 static inline u32 rmv(void) { return opsz16 ? rm16() : rm32(); }
 static inline void wrmv(u32 v) { if (opsz16) wrm16((u16)v); else wrm32(v); }
@@ -114,9 +117,9 @@ static inline u32 fimmv(void) { return opsz16 ? f16() : f32(); }
 #define VBITS (opsz16 ? 16 : 32)
 
 /* ---------------- flags ---------------- */
-static inline u32 maskb(int bits) { return bits == 32 ? 0xffffffffu : ((1u << bits) - 1); }
-static inline u32 signb(int bits) { return 1u << (bits - 1); }
-static inline void szp(u32 r, int bits) {
+static inline __attribute__((always_inline)) u32 maskb(int bits) { return bits == 32 ? 0xffffffffu : ((1u << bits) - 1); }
+static inline __attribute__((always_inline)) u32 signb(int bits) { return 1u << (bits - 1); }
+static inline __attribute__((always_inline)) void szp(u32 r, int bits) {
     C.flags &= ~(F_SF | F_ZF | F_PF);
     r &= maskb(bits);
     if (!r) C.flags |= F_ZF;
@@ -124,7 +127,7 @@ static inline void szp(u32 r, int bits) {
     C.flags |= parity_tab[r & 0xff];
 }
 
-static u32 alu(int op, u32 a, u32 b, int bits) {
+static inline __attribute__((always_inline)) u32 alu(int op, u32 a, u32 b, int bits) {
     u32 m = maskb(bits), s = signb(bits), r = 0;
     a &= m; b &= m;
     u32 cin = C.flags & F_CF;
@@ -143,7 +146,7 @@ static u32 alu(int op, u32 a, u32 b, int bits) {
     return r;
 }
 
-static u32 inc_dec(u32 a, int dec, int bits) {
+static inline __attribute__((always_inline)) u32 inc_dec(u32 a, int dec, int bits) {
     u32 m = maskb(bits), s = signb(bits);
     a &= m;
     u32 r = (dec ? a - 1 : a + 1) & m;
@@ -154,7 +157,7 @@ static u32 inc_dec(u32 a, int dec, int bits) {
     return r;
 }
 
-static u32 shift(int op, u32 a, u32 cnt, int bits) {
+static inline __attribute__((always_inline)) u32 shift(int op, u32 a, u32 cnt, int bits) {
     u32 m = maskb(bits), s = signb(bits);
     a &= m;
     cnt &= 31;
@@ -209,7 +212,7 @@ static u32 shift(int op, u32 a, u32 cnt, int bits) {
     return r;
 }
 
-static int cond(int c) {
+static inline __attribute__((always_inline)) int cond(int c) {
     u32 f = C.flags; int r;
     switch (c >> 1) {
     case 0: r = (f & F_OF) != 0; break;
@@ -800,6 +803,278 @@ void cpu_backtrace(const char *why) {
     for (int i = 0; i < 24 && bp > 0x1000 && bp < MEM_SIZE - 8; i++) { n += snprintf(b + n, sizeof b - n, "%s ", mod_describe(rd32(bp + 4))); u32 nb = rd32(bp); if (nb <= bp || n > 1900) break; bp = nb; }
     emu_log("%s: %s", why, b);
 }
+/* ---------------- IR cache interpreter ----------------
+   Decoded basic blocks (x86dec.h, shared with the JIT) cached by entry eip.
+   Common instructions execute directly from the decoded form; anything else
+   falls back to step() for that one instruction.  A block's raw bytes are
+   snapshotted and memcmp-validated on every entry, so self-modifying code,
+   E9 hook patches (ddraw/hotfix), state loads and restarts can never run
+   stale decodings: a mismatch rebuilds the block.  Stores into the block
+   being executed (wrm8/16/32 watch) end the block early. */
+#define IR_BUCKETS 16384
+#define IR_MAXBLK 32768
+#define IR_MAXINS 64
+typedef struct IrBlk { u32 eip; u16 n, len; u8 *bytes; u64 tail_mask; I *ins; struct IrBlk *next; } IrBlk;
+static IrBlk *ir_tab[IR_BUCKETS];
+static int ir_nblk;
+static struct IrBlk *ir_last;
+
+void ir_flush(void) {
+    for (int i = 0; i < IR_BUCKETS; i++) {
+        IrBlk *b = ir_tab[i];
+        while (b) { IrBlk *nx = b->next; free(b->bytes); free(b->ins); free(b); b = nx; }
+        ir_tab[i] = NULL;
+    }
+    ir_nblk = 0;
+    ir_last = NULL;
+}
+
+static int ir_build(IrBlk *b, u32 eip) {
+    I tmp[IR_MAXINS]; int n = 0; u32 p = eip;
+    while (n < IR_MAXINS) {
+        if (p < 0x10000 || p > MEM_SIZE - 32) break;
+        if (!decode(p, &tmp[n]) || !tmp[n].len) break;
+        I *x = &tmp[n]; n++; p += x->len;
+        if (x->kind != K_NONE || x->end) break;
+        if (x->op >= 0xA4 && x->op <= 0xAF && (x->op & 0xF8) != 0xA8) break; /* string ops: rep runs long */
+        if (p - eip > 512) break;
+    }
+    if (!n) return 0;
+    free(b->bytes); free(b->ins);
+    b->eip = eip; b->n = (u16)n; b->len = (u16)(p - eip);
+    b->bytes = calloc(1, (b->len + 7) & ~7u); memcpy(b->bytes, M + eip, b->len);
+    b->tail_mask = (b->len & 7) ? (~0ull >> (64 - 8 * (b->len & 7))) : ~0ull;
+    b->ins = malloc(sizeof(I) * n); memcpy(b->ins, tmp, sizeof(I) * n);
+    return 1;
+}
+
+static inline int ir_match(IrBlk *b) {
+    /* inlined u64-chunk compare; libc memcmp call overhead ate the gains */
+    const u64 *want = (const u64 *)b->bytes, *got = (const u64 *)(M + b->eip);
+    int chunks = (b->len + 7) >> 3;
+    for (int i = 0; i < chunks - 1; i++) if (want[i] != got[i]) return 0;
+    return ((want[chunks - 1] ^ got[chunks - 1]) & b->tail_mask) == 0;
+}
+static IrBlk *ir_lookup(u32 eip) {
+    if (eip < 0x10000 || eip > MEM_SIZE - 32) return NULL;
+    if (ir_last && ir_last->eip == eip && ir_match(ir_last)) return ir_last;
+    IrBlk **pp = &ir_tab[(eip ^ (eip >> 12)) & (IR_BUCKETS - 1)];
+    for (IrBlk *b = *pp; b; b = b->next) {
+        if (b->eip != eip) continue;
+        if (ir_match(b)) { ir_last = b; return b; }
+        if (!ir_build(b, eip)) { ir_last = NULL; return NULL; }
+        ir_last = b; return b;   /* code changed under us: re-decoded */
+    }
+    if (ir_nblk >= IR_MAXBLK) ir_flush();
+    IrBlk *b = calloc(1, sizeof *b);
+    if (!ir_build(b, eip)) { free(b); return NULL; }
+    b->next = *pp; *pp = b; ir_nblk++;
+    ir_last = b;
+    return b;
+}
+
+/* execute one decoded instruction; 1 = done (C.eip set), 0 = use step() */
+static inline __attribute__((always_inline)) int ir_exec_one(I *x) {
+    u8 op = x->op;
+    seg_base = x->seg ? C.fs_base : 0; opsz16 = x->opsz16; rep = x->rep;
+    mod_ = x->mod; reg_ = x->reg; rm_ = x->rm;
+    ea = (u32)x->disp + seg_base;
+    if (x->base >= 0) ea += R[x->base];
+    if (x->index >= 0) ea += R[x->index] << x->scale;
+    cpu_last_eip = x->eip;
+    C.eip = x->eip + x->len;
+    if (x->two) {
+        u8 o2 = x->op2;
+        if (o2 >= 0x80 && o2 <= 0x8F) { if (cond(o2 & 15)) C.eip = x->target; return 1; }
+        if (o2 >= 0x90 && o2 <= 0x9F) { wrm8(cond(o2 & 15) ? 1 : 0); return 1; }
+        if (o2 >= 0x40 && o2 <= 0x4F) { u32 v = rmv(); if (cond(o2 & 15)) setrv(reg_, v); return 1; }
+        if (o2 >= 0xC8 && o2 <= 0xCF) { u32 v = R[o2 & 7]; R[o2 & 7] = (v >> 24) | ((v >> 8) & 0xff00) | ((v << 8) & 0xff0000) | (v << 24); return 1; }
+        switch (o2) {
+        case 0xB6: setrv(reg_, rm8()); return 1;
+        case 0xB7: setrv(reg_, rm16()); return 1;
+        case 0xBE: setrv(reg_, (u32)(s32)(s8)rm8()); return 1;
+        case 0xBF: setrv(reg_, (u32)(s32)(s16)rm16()); return 1;
+        case 0xAF:
+            if (opsz16) { s32 r = (s32)(s16)rm16() * (s32)(s16)getr16(reg_); setr16(reg_, (u16)r); int ov = r != (s16)r; C.flags = (C.flags & ~(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0); }
+            else { s64 r = (s64)(s32)rm32() * (s64)(s32)R[reg_]; R[reg_] = (u32)r; int ov = r != (s32)r; C.flags = (C.flags & ~(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0); }
+            return 1;
+        case 0xBC: case 0xBD: { u32 v = rmv();
+            if (!v) { C.flags |= F_ZF; return 1; }
+            C.flags &= ~F_ZF;
+            setrv(reg_, (u32)(o2 == 0xBC ? __builtin_ctz(v) : 31 - __builtin_clz(v)));
+            return 1; }
+        case 0xC0: { u8 a = rm8(), b = getr8(reg_); u8 r = (u8)alu(0, a, b, 8); setr8(reg_, a); wrm8(r); return 1; }
+        case 0xC1: { u32 a = rmv(), b = getrv(reg_); u32 r = alu(0, a, b, VBITS); setrv(reg_, a); wrmv(r); return 1; }
+        case 0xB0: { u8 d = rm8(); alu(7, (u8)R[EAX], d, 8); if (C.flags & F_ZF) wrm8(getr8(reg_)); else setr8(0, d); return 1; }
+        case 0xB1: { u32 d = rmv(); alu(7, getrv(EAX), d, VBITS); if (C.flags & F_ZF) wrmv(getrv(reg_)); else setrv(EAX, d); return 1; }
+        case 0xA2:
+            if (R[EAX] == 0) { R[EAX] = 1; R[EBX] = 0x756e6547; R[EDX] = 0x49656e69; R[ECX] = 0x6c65746e; }
+            else { R[EAX] = 0x543; R[EBX] = 0; R[ECX] = 0; R[EDX] = 0x808001; }
+            return 1;
+        case 0x31: { u64 t = cpu_icount; R[EAX] = (u32)t; R[EDX] = (u32)(t >> 32); return 1; }
+        case 0x1F: return 1;
+        default: return 0;
+        }
+    }
+    if (op < 0x40 && (op & 7) < 6) {
+        int aop = op >> 3;
+        switch (op & 7) {
+        case 0: { u8 r = (u8)alu(aop, rm8(), getr8(reg_), 8); if (aop != 7) wrm8(r); return 1; }
+        case 1: { u32 r = alu(aop, rmv(), getrv(reg_), VBITS); if (aop != 7) wrmv(r); return 1; }
+        case 2: { u8 r = (u8)alu(aop, getr8(reg_), rm8(), 8); if (aop != 7) setr8(reg_, r); return 1; }
+        case 3: { u32 r = alu(aop, getrv(reg_), rmv(), VBITS); if (aop != 7) setrv(reg_, r); return 1; }
+        case 4: { u8 r = (u8)alu(aop, (u8)R[EAX], (u8)x->imm, 8); if (aop != 7) setr8(0, r); return 1; }
+        default: { u32 r = alu(aop, getrv(EAX), x->imm, VBITS); if (aop != 7) setrv(EAX, r); return 1; }
+        }
+    }
+    switch (op) {
+    case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
+        setrv(op & 7, inc_dec(getrv(op & 7), 0, VBITS)); return 1;
+    case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
+        setrv(op & 7, inc_dec(getrv(op & 7), 1, VBITS)); return 1;
+    case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
+        if (opsz16) { R[ESP] -= 2; wr16(R[ESP], (u16)R[op & 7]); } else push32(R[op & 7]); return 1;
+    case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
+        if (opsz16) { u16 v = rd16(R[ESP]); R[ESP] += 2; setr16(op & 7, v); } else R[op & 7] = pop32(); return 1;
+    case 0x60: { u32 sp = R[ESP]; for (int i = 0; i < 8; i++) push32(i == ESP ? sp : R[i]); return 1; }
+    case 0x61: { for (int i = 7; i >= 0; i--) { u32 v = pop32(); if (i != ESP) R[i] = v; } return 1; }
+    case 0x68: if (opsz16) { R[ESP] -= 2; wr16(R[ESP], (u16)x->imm); } else push32(x->imm); return 1;
+    case 0x6A: if (opsz16) { R[ESP] -= 2; wr16(R[ESP], (u16)x->imm); } else push32(x->imm); return 1;
+    case 0x69: case 0x6B:
+        if (opsz16) { s32 r = (s32)(s16)rm16() * (s32)x->imm; setr16(reg_, (u16)r); int ov = r != (s16)r; C.flags = (C.flags & ~(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0); }
+        else { s64 r = (s64)(s32)rm32() * (s32)x->imm; R[reg_] = (u32)r; int ov = r != (s32)r; C.flags = (C.flags & ~(F_CF | F_OF)) | (ov ? F_CF | F_OF : 0); }
+        return 1;
+    case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
+    case 0x78: case 0x79: case 0x7A: case 0x7B: case 0x7C: case 0x7D: case 0x7E: case 0x7F:
+        if (cond(op & 15)) C.eip = x->target; return 1;
+    case 0x80: case 0x82: { u8 r = (u8)alu(reg_, rm8(), (u8)x->imm, 8); if (reg_ != 7) wrm8(r); return 1; }
+    case 0x81: case 0x83: { u32 r = alu(reg_, rmv(), x->imm, VBITS); if (reg_ != 7) wrmv(r); return 1; }
+    case 0x84: alu(4, rm8(), getr8(reg_), 8); return 1;
+    case 0x85: alu(4, rmv(), getrv(reg_), VBITS); return 1;
+    case 0x86: { u8 a = rm8(); wrm8(getr8(reg_)); setr8(reg_, a); return 1; }
+    case 0x87: { u32 a = rmv(); wrmv(getrv(reg_)); setrv(reg_, a); return 1; }
+    case 0x88: wrm8(getr8(reg_)); return 1;
+    case 0x89: wrmv(getrv(reg_)); return 1;
+    case 0x8A: setr8(reg_, rm8()); return 1;
+    case 0x8B: setrv(reg_, rmv()); return 1;
+    case 0x8C: wrm16(reg_ == 4 ? 0x3b : 0x23); return 1;
+    case 0x8D: setrv(reg_, ea - seg_base); return 1;
+    case 0x8E: return 1;
+    case 0x90: return 1;
+    case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: {
+        u32 a = getrv(EAX); setrv(EAX, getrv(op & 7)); setrv(op & 7, a); return 1; }
+    case 0x98: if (opsz16) setr16(EAX, (u16)(s16)(s8)R[EAX]); else R[EAX] = (u32)(s32)(s16)R[EAX]; return 1;
+    case 0x99: if (opsz16) setr16(EDX, (R[EAX] & 0x8000) ? 0xffff : 0); else R[EDX] = (R[EAX] & 0x80000000u) ? 0xffffffffu : 0; return 1;
+    case 0x9B: return 1;
+    case 0x9C: push32((C.flags & 0x200fd5) | 0x202); return 1;
+    case 0x9D: C.flags = (pop32() & 0x200fd5) | 0x202; return 1;
+    case 0x9E: C.flags = (C.flags & ~0xd5u) | ((R[EAX] >> 8) & 0xd5); return 1;
+    case 0x9F: setr8(4, (u8)((C.flags & 0xd5) | 2)); return 1;
+    case 0xA0: setr8(0, rd8(ea)); return 1;
+    case 0xA1: setrv(EAX, opsz16 ? rd16(ea) : rd32(ea)); return 1;
+    case 0xA2: wr8(ea, (u8)R[EAX]); if (ea >= ir_wlo && ea < ir_whi) ir_dirty = 1; return 1;
+    case 0xA3: if (opsz16) wr16(ea, (u16)R[EAX]); else wr32(ea, R[EAX]); if (ea >= ir_wlo && ea < ir_whi) ir_dirty = 1; return 1;
+    case 0xA8: alu(4, (u8)R[EAX], (u8)x->imm, 8); return 1;
+    case 0xA9: alu(4, getrv(EAX), x->imm, VBITS); return 1;
+    case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
+        setr8(op & 7, (u8)x->imm); return 1;
+    case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF:
+        setrv(op & 7, x->imm); return 1;
+    case 0xC0: wrm8((u8)shift(reg_, rm8(), x->imm, 8)); return 1;
+    case 0xC1: wrmv(shift(reg_, rmv(), x->imm, VBITS)); return 1;
+    case 0xC2: C.eip = pop32(); R[ESP] += x->imm; return 1;
+    case 0xC3: C.eip = pop32(); return 1;
+    case 0xC6: wrm8((u8)x->imm); return 1;
+    case 0xC7: wrmv(x->imm); return 1;
+    case 0xC9: R[ESP] = R[EBP]; R[EBP] = pop32(); return 1;
+    case 0xD0: wrm8((u8)shift(reg_, rm8(), 1, 8)); return 1;
+    case 0xD1: wrmv(shift(reg_, rmv(), 1, VBITS)); return 1;
+    case 0xD2: wrm8((u8)shift(reg_, rm8(), R[ECX] & 0xff, 8)); return 1;
+    case 0xD3: wrmv(shift(reg_, rmv(), R[ECX] & 0xff, VBITS)); return 1;
+    case 0xD7: setr8(0, rd8(seg_base + R[EBX] + (R[EAX] & 0xff))); return 1;
+    case 0xE0: case 0xE1: case 0xE2: { R[ECX]--; int z = (C.flags & F_ZF) != 0;
+        if (R[ECX] != 0 && (op == 0xE2 || (op == 0xE1 && z) || (op == 0xE0 && !z))) C.eip = x->eip + x->len + (s32)x->imm;
+        return 1; }
+    case 0xE3: if (!R[ECX]) C.eip = x->target; return 1;
+    case 0xE8: push32(C.eip); C.eip = x->target; return 1;
+    case 0xE9: case 0xEB: C.eip = x->target; return 1;
+    case 0xF5: C.flags ^= F_CF; return 1;
+    case 0xF6: { u8 v = rm8();
+        switch (reg_) {
+        case 0: case 1: alu(4, v, (u8)x->imm, 8); return 1;
+        case 2: wrm8(~v); return 1;
+        case 3: { u8 r = (u8)alu(5, 0, v, 8); wrm8(r); if (v) C.flags |= F_CF; else C.flags &= ~F_CF; return 1; }
+        case 4: { u16 r = (u16)((u8)R[EAX] * v); setr16(EAX, r); int h = (r >> 8) != 0; C.flags = (C.flags & ~(F_CF | F_OF)) | (h ? F_CF | F_OF : 0); return 1; }
+        case 5: { s16 r = (s16)((s8)R[EAX] * (s8)v); setr16(EAX, (u16)r); int h = r != (s8)r; C.flags = (C.flags & ~(F_CF | F_OF)) | (h ? F_CF | F_OF : 0); return 1; }
+        case 6: { if (!v) { cpu_halt("div by zero"); return 1; } u16 a = (u16)R[EAX]; u16 q = a / v; if (q > 0xff) { cpu_halt("div overflow"); return 1; } setr8(0, (u8)q); setr8(4, (u8)(a % v)); return 1; }
+        case 7: { if (!v) { cpu_halt("idiv by zero"); return 1; } s16 a = (s16)R[EAX]; s16 q = a / (s8)v; setr8(0, (u8)q); setr8(4, (u8)(a % (s8)v)); return 1; }
+        }
+        return 0; }
+    case 0xF7:
+        if (opsz16) { u16 v = rm16();
+            switch (reg_) {
+            case 0: case 1: alu(4, v, (u16)x->imm, 16); return 1;
+            case 2: wrm16(~v); return 1;
+            case 3: { u16 r = (u16)alu(5, 0, v, 16); wrm16(r); if (v) C.flags |= F_CF; else C.flags &= ~F_CF; return 1; }
+            case 4: { u32 r = (u32)(u16)R[EAX] * v; setr16(EAX, (u16)r); setr16(EDX, (u16)(r >> 16)); int h = (r >> 16) != 0; C.flags = (C.flags & ~(F_CF | F_OF)) | (h ? F_CF | F_OF : 0); return 1; }
+            case 5: { s32 r = (s32)(s16)R[EAX] * (s16)v; setr16(EAX, (u16)r); setr16(EDX, (u16)(r >> 16)); int h = r != (s16)r; C.flags = (C.flags & ~(F_CF | F_OF)) | (h ? F_CF | F_OF : 0); return 1; }
+            case 6: { if (!v) { cpu_halt("div0"); return 1; } u32 a = ((R[EDX] & 0xffff) << 16) | (R[EAX] & 0xffff); setr16(EAX, (u16)(a / v)); setr16(EDX, (u16)(a % v)); return 1; }
+            case 7: { if (!v) { cpu_halt("idiv0"); return 1; } s32 a = (s32)(((R[EDX] & 0xffff) << 16) | (R[EAX] & 0xffff)); setr16(EAX, (u16)(a / (s16)v)); setr16(EDX, (u16)(a % (s16)v)); return 1; }
+            }
+        } else { u32 v = rm32();
+            switch (reg_) {
+            case 0: case 1: alu(4, v, x->imm, 32); return 1;
+            case 2: wrm32(~v); return 1;
+            case 3: { u32 r = alu(5, 0, v, 32); wrm32(r); if (v) C.flags |= F_CF; else C.flags &= ~F_CF; return 1; }
+            case 4: { u64 r = (u64)R[EAX] * v; R[EAX] = (u32)r; R[EDX] = (u32)(r >> 32); int h = R[EDX] != 0; C.flags = (C.flags & ~(F_CF | F_OF)) | (h ? F_CF | F_OF : 0); return 1; }
+            case 5: { s64 r = (s64)(s32)R[EAX] * (s32)v; R[EAX] = (u32)r; R[EDX] = (u32)((u64)r >> 32); int h = r != (s32)r; C.flags = (C.flags & ~(F_CF | F_OF)) | (h ? F_CF | F_OF : 0); return 1; }
+            case 6: { if (!v) { cpu_halt("div0 32"); return 1; } u64 a = ((u64)R[EDX] << 32) | R[EAX]; u64 q = a / v; if (q > 0xffffffffu) { cpu_halt("div ovf"); return 1; } R[EAX] = (u32)q; R[EDX] = (u32)(a % v); return 1; }
+            case 7: { if (!v) { cpu_halt("idiv0 32"); return 1; } s64 a = (s64)(((u64)R[EDX] << 32) | R[EAX]); s64 q = a / (s32)v; R[EAX] = (u32)q; R[EDX] = (u32)(a % (s32)v); return 1; }
+            }
+        }
+        return 0;
+    case 0xF8: C.flags &= ~F_CF; return 1;
+    case 0xF9: C.flags |= F_CF; return 1;
+    case 0xFA: case 0xFB: return 1;
+    case 0xFC: C.flags &= ~F_DF; return 1;
+    case 0xFD: C.flags |= F_DF; return 1;
+    case 0xFE:
+        if (reg_ == 0) { wrm8((u8)inc_dec(rm8(), 0, 8)); return 1; }
+        if (reg_ == 1) { wrm8((u8)inc_dec(rm8(), 1, 8)); return 1; }
+        return 0;
+    case 0xFF:
+        switch (reg_) {
+        case 0: wrmv(inc_dec(rmv(), 0, VBITS)); return 1;
+        case 1: wrmv(inc_dec(rmv(), 1, VBITS)); return 1;
+        case 2: { u32 t = rm32(); push32(C.eip); C.eip = t; return 1; }
+        case 4: C.eip = rm32(); return 1;
+        case 6: push32(rmv()); return 1;
+        default: return 0;
+        }
+    default: return 0;
+    }
+}
+
+static int ir_exec(IrBlk *b) {
+    u32 save_lo = ir_wlo, save_hi = ir_whi; int save_dirty = ir_dirty;
+    ir_wlo = b->eip; ir_whi = b->eip + b->len; ir_dirty = 0;
+    int done = 0;
+    for (int i = 0; i < b->n; i++) {
+        I *x = &b->ins[i];
+        if (!ir_exec_one(x)) {
+            C.eip = x->eip;
+            step();
+            done++;
+            if (C.eip != x->eip + x->len || cpu_stop || ir_dirty) break;
+            continue;
+        }
+        done++;
+        if (ir_dirty || cpu_halted) break;
+    }
+    ir_wlo = save_lo; ir_whi = save_hi; ir_dirty = save_dirty;
+    return done;
+}
+
 void interp_one(void) { flags_sync(); step(); }
 
 static void interp_exec(void) {
@@ -808,11 +1083,26 @@ static void interp_exec(void) {
     static u32 wa, wv; static u32 le; extern int det_n; if (!wa) { wa = getenv("ZW_WATCHA") ? (u32)strtoul(getenv("ZW_WATCHA"), 0, 16) : 4; }
     while (!cpu_stop) for (int n = 0; n < 2048 && !cpu_stop; n++) { le = C.eip; step(); u32 v; memcpy(&v, M + wa, 4); if (v != wv) { if ((v ^ wv) & ~0u) emu_log("W f%d %08x->%08x at %08x ret %08x", det_n, wv, v, le, rd32(C.r[EBP] + 4)); wv = v; } }
 #endif
+    static int use_ir = -1;
+    /* IR cache measured slower than the optimized step() loop on the
+       host (see perf report); keep it opt-in for on-device A/B. */
+    if (use_ir < 0) use_ir = getenv("ARC_IR") != NULL;
     while (!cpu_stop) {
-        for (int n = 0; n < 2048 && !cpu_stop; n++) {
+        /* icount is batched per block/chunk (RDTSC reads it; a chunk of
+           staleness is timing-only).  The trace ring keeps block/chunk-entry
+           eips, which is what halt diagnostics use. */
+        if (use_ir) {
+            for (int n = 0; n < 2048 && !cpu_stop; ) {
+                trace_ring[trace_pos++ & 255] = C.eip;
+                IrBlk *b = ir_lookup(C.eip);
+                if (b) { int d = ir_exec(b); cpu_icount += (u64)d; n += d; }
+                else { step(); cpu_icount++; n++; }
+            }
+        } else {
             trace_ring[trace_pos++ & 255] = C.eip;
-            cpu_icount++;
-            step();
+            int n = 0;
+            for (; n < 2048 && !cpu_stop; n++) step();
+            cpu_icount += (u64)n;
         }
     }
 }

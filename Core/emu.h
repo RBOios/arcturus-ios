@@ -89,6 +89,8 @@ void flags_sync(void);
 void cpu_halt(const char *fmt, ...);
 int  jit_init(void);
 void jit_flush(void);
+void ir_flush(void);              /* interpreter IR cache invalidation */
+void hotfix_init(void);           /* native hotspot hooks (hotfix.c) */
 static inline void push32(u32 v) { C.r[ESP] -= 4; wr32(C.r[ESP], v); }
 static inline u32 pop32(void) { u32 v = rd32(C.r[ESP]); C.r[ESP] += 4; return v; }
 

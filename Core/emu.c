@@ -155,7 +155,7 @@ int emu_init(const char *game, const char *save, const char *font, FrontendCallb
     char exe[64] = ""; for (int i = 0; vfs_exe_names[i]; i++) { snprintf(exe, sizeof exe, "C:\\ARCTURUS\\%s", vfs_exe_names[i]); if (vfs_stat(vfs_exe_names[i], NULL) == 1) break; }
     emu_log("[boot] loading %s", exe);
     if (mod_load(exe) != EXE_BASE) { snprintf(err, errlen, "cannot load %s", exe); emu_log("[boot] mod_load failed"); return 0; }
-    C.r[ESP] = STACK_HI - 0x100; push32(0); C.eip = EXE_BASE + mod_by_addr(EXE_BASE)->entry; extern void ddraw_hooks(void); ddraw_hooks(); extern void talk_init(void); talk_init(); extern void uifix_init(void); uifix_init();
+    C.r[ESP] = STACK_HI - 0x100; push32(0); C.eip = EXE_BASE + mod_by_addr(EXE_BASE)->entry; extern void ddraw_hooks(void); ddraw_hooks(); hotfix_init(); extern void talk_init(void); talk_init(); extern void uifix_init(void); uifix_init();
     return 1;
 }
 void emu_start(void) {

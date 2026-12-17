@@ -195,7 +195,7 @@ static void k_CreateFileA(void) {
     const char *name = gstr(ARG(0)); u32 access = ARG(1), disp = ARG(4); char rel[300]; guest_rel(name, rel, sizeof rel);
     int ex = vfs_stat(rel, NULL), wr = (access & 0x40000000u) != 0;
     if (ex == 2) { ERR(5); hle_ret(0xffffffffu); return; }
-    if (!ex && (disp == 3 || disp == 5)) { ERR(2); emu_log("CreateFile %s: not found", name); hle_ret(0xffffffffu); return; }
+    if (!ex && (disp == 3 || disp == 5)) { ERR(2); if (vfs_notfound_first(rel)) emu_log("CreateFile %s: not found", name); hle_ret(0xffffffffu); return; }
     if (ex && disp == 1) { ERR(80); hle_ret(0xffffffffu); return; }
     int i; for (i = 0; i < MAX_FILES; i++) if (!K.f[i].used) break;
     if (i == MAX_FILES) { emu_log("out of file handles"); ERR(4); hle_ret(0xffffffffu); return; }
@@ -234,7 +234,7 @@ static void k_CloseHandle(void) { int i = fidx(ARG(0)); if (i >= 0) { fdrop(i); 
 /* 16-bit style file API */
 static void k_lopen(void) {
     const char *name = gstr(ARG(0)); u32 mode = ARG(1) & 3; char rel[300]; guest_rel(name, rel, sizeof rel);
-    if (vfs_stat(rel, NULL) != 1) { ERR(2); emu_log("_lopen %s: not found", name); hle_ret(0xffffffffu); return; }
+    if (vfs_stat(rel, NULL) != 1) { ERR(2); if (vfs_notfound_first(rel)) emu_log("_lopen %s: not found", name); hle_ret(0xffffffffu); return; }
     int i; for (i = 0; i < MAX_FILES; i++) if (!K.f[i].used) break; if (i == MAX_FILES) { ERR(4); hle_ret(0xffffffffu); return; }
     memset(&K.f[i], 0, sizeof K.f[i]); fdrop(i); K.f[i].used = 1; K.f[i].write = mode != 0; snprintf(K.f[i].rel, sizeof K.f[i].rel, "%s", rel);
     hle_ret(0x100 + 4 * (u32)i);

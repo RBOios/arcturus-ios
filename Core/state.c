@@ -98,7 +98,7 @@ static int do_load(const char *path) {
     for (int i = 0; i < nregions; i++) memcpy(regions[i].ptr, tmp[i], regions[i].size);
     hle_names_load(nb, (int)ns);
     { void *jc = C.jit_jc; u64 sp = C.jit_sp; C = c; C.jit_jc = jc; C.jit_sp = sp; C.jit_link = 0; C.stop = 1; }
-    vtime_set(vt); jit_flush(); for (int i = 0; i < nonload; i++) onload[i](); ok = 1;
+    vtime_set(vt); jit_flush(); ir_flush(); for (int i = 0; i < nonload; i++) onload[i](); ok = 1;
 done:
     for (int i = 0; i < 16; i++) free(tmp[i]); free(nb); fclose(f); return ok;
 }
