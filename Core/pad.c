@@ -9,9 +9,8 @@
 #include <stdlib.h>
 
 extern volatile u32 game_loop; extern const char *game_frame(int *mode); extern int mouse_enabled(void); extern void state_on_load(void (*)(void));
-/* the game draws its 640x480 windows in the middle of a larger screen: spots are given for 640x480 */
-#define OX ((GW - 640) / 2)
-#define OY ((GH - 480) / 2)
+/* the game draws its 640x480 windows blown up to the screen's height and centred: spots are given for 640x480 (uifix.c) */
+extern int ui_x(int x), ui_y(int y), ui_x640(int x), ui_y640(int y);
 static volatile u32 btn, latch; static volatile float ax[4]; static volatile float ptr_speed = 400;
 void emu_pad_button(int f, int down) { if (f < 0 || f >= PAD_COUNT) return; if (down) { __atomic_or_fetch(&latch, 1u << f, __ATOMIC_SEQ_CST); __atomic_or_fetch(&btn, 1u << f, __ATOMIC_SEQ_CST); } else __atomic_and_fetch(&btn, ~(1u << f), __ATOMIC_SEQ_CST); }
 void emu_pad_sticks(float lx, float ly, float rx, float ry) { ax[0] = lx; ax[1] = ly; ax[2] = rx; ax[3] = ry; }
@@ -69,10 +68,10 @@ static int scen_jump(int dx, int dy, int only_if_free) {
 }
 /* the three lines of the game over menu */
 static int over_jump(int dx, int dy, int only_if_free) {
-    int px = (int)rd32(0x6A469C) - OX, py = (int)rd32(0x6A46A0) - OY, cur = abs(px - 320) < 80 && py >= 367 && py < 427 ? (py - 367) / 20 : -1; if (only_if_free && cur >= 0) return 0;
-    int to = cur < 0 ? 0 : (cur + (dy > 0) + 2 * (dy < 0)) % 3; (void)dx; user_input_push(1, 300 + OX, 377 + 20 * to + OY); return 1;
+    int px = ui_x640((int)rd32(0x6A469C)), py = ui_y640((int)rd32(0x6A46A0)), cur = abs(px - 320) < 80 && py >= 367 && py < 427 ? (py - 367) / 20 : -1; if (only_if_free && cur >= 0) return 0;
+    int to = cur < 0 ? 0 : (cur + (dy > 0) + 2 * (dy < 0)) % 3; (void)dx; user_input_push(1, ui_x(300), ui_y(377 + 20 * to)); return 1;
 }
-static void click_at(int x, int y) { cx_ = x + OX; cy_ = y + OY; seq = 1; seq_t = host_ms(); }
+static void click_at(int x, int y) { cx_ = ui_x(x); cy_ = ui_y(y); seq = 1; seq_t = host_ms(); }
 
 /* called once per game frame, before the input events are handled */
 void pad_tick(void) {

@@ -44,6 +44,8 @@ int  emu_get_frame(uint32_t *rgba, int *seq);          /* 640x480; 1 if changed 
 int  emu_state_save(const char *path);
 int  emu_state_load(const char *path);
 int  emu_state_peek_thumb(const char *path, uint32_t *rgba);
+int emu_state_size(const char *path);
+int emu_ui_request(void);   /* 1 once: the game over menu wants the app's newest save loaded */                  /* the game size a state was made with: w << 16 | h, 0 if unreadable */
 const char *emu_error(void);
 int  emu_exited(void);
 void emu_audio_render(int16_t *out, int frames);       /* 44100 Hz stereo */

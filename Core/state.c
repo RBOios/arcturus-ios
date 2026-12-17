@@ -6,7 +6,7 @@
 
 typedef struct { char name[16]; void *ptr; u32 size; } Region;
 static Region regions[16]; static int nregions;
-static void (*onload[8])(void); static int nonload;
+static void (*onload[24])(void); static int nonload;
 static volatile int req, result; static char req_path[1024];
 static pthread_mutex_t smx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -14,7 +14,7 @@ void state_register(const char *name, void *ptr, u32 size) {
     for (int i = 0; i < nregions; i++) if (!strcmp(regions[i].name, name)) { regions[i].ptr = ptr; regions[i].size = size; return; }
     snprintf(regions[nregions].name, 16, "%s", name); regions[nregions].ptr = ptr; regions[nregions].size = size; nregions++;
 }
-void state_on_load(void (*fn)(void)) { for (int i = 0; i < nonload; i++) if (onload[i] == fn) return; onload[nonload++] = fn; }
+void state_on_load(void (*fn)(void)) { for (int i = 0; i < nonload; i++) if (onload[i] == fn) return; if (nonload < (int)(sizeof onload / sizeof *onload)) onload[nonload++] = fn; else emu_log("state: too many load hooks"); }
 int state_pending(void) { return req != 0; }
 
 extern void vtime_set(double vt); extern void frame_snapshot(u32 *pix);
@@ -71,6 +71,11 @@ static int do_save(const char *path) {
     remove(path);
 #endif
     return rename(tmp, path) == 0;           /* POSIX rename replaces the old file in one step: a kill can never leave neither */
+}
+int emu_state_size(const char *path) {
+    FILE *f = fopen(path, "rb"); if (!f) return 0; u32 hdr[2]; int r = 0;
+    if (fread(hdr, 4, 2, f) == 2 && hdr[0] == MAGIC) { u32 v = hdr[1] - VERSION; r = v == 0 ? 640 << 16 | 480 : (int)((v >> 20) << 16 | (v >> 8 & 0xfff)); }
+    fclose(f); return r;
 }
 static int do_load(const char *path) {
     FILE *f = fopen(path, "rb"); if (!f) return 0; u32 hdr[4]; int ok = 0; void *tmp[16] = { 0 }; u8 *nb = NULL;

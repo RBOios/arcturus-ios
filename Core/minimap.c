@@ -117,6 +117,8 @@ static int field_free(const u32 *k) { return k[0] && !k[1] && !k[2] && !k[3]; }
 static int field_state(char *map, int n, float *x, float *z, float *yaw) {
     if (!M) return 0;   /* guest memory is allocated by emu_init; the UI polls before the game starts */
     u32 f = rd32(FRAME_PTR);
+    extern volatile u32 game_loop;
+    if (game_loop != 0x49ACE4) return 0;              /* the quit box and the like run loops of their own over the field */
     if (!gok(f, 0x100) || rd32(f) != VT_FIELD) return 0;
     u32 st = rd32(f + 0x64); if (st != 0 && st != 6) return 0;
     {   /* the party can be walked only outside talk, scripted scenes and windows */

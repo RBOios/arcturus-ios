@@ -22,7 +22,7 @@ extern void pad_tick(void), pad_init(void);
 volatile u32 game_loop; u32 game_loop_bp;    /* frame pointer of the loop's function */
 static void find_loop(void) { u32 b = C.r[EBP]; for (int i = 0; i < 8 && gok(b, 8); i++) { u32 r = rd32(b + 4); if (r > 0x401005 && r < 0x629000 && rd8(r - 5) == 0xE8 && r + rd32(r - 4) == 0x4322E1) { game_loop = r - 5; game_loop_bp = rd32(b); return; } u32 n = rd32(b); if (n <= b) return; b = n; } }
 static void d_GetDeviceData(void) {
-    find_loop(); pad_tick(); user_pump_input(); u32 cb = ARG(1), o = ARG(2), pn = ARG(3), want = rd32(pn), got = 0;
+    find_loop(); pad_tick(); { extern void uifix_tick(void); uifix_tick(); } user_pump_input(); u32 cb = ARG(1), o = ARG(2), pn = ARG(3), want = rd32(pn), got = 0;
     if (IS.abs_on) { int dx = IS.ax - (s32)rd32(CURX), dy = IS.ay - (s32)rd32(CURY); if (IS.n <= 126) { int k = 0; if (dy) k++; if (dx) k++; memmove(IS.q + k, IS.q, (size_t)IS.n * sizeof IS.q[0]); IS.n += k; if (dx) { IS.q[0].ofs = 0; IS.q[0].data = (u32)dx; } if (dy) { IS.q[k - 1].ofs = 4; IS.q[k - 1].data = (u32)dy; } } IS.abs_on = 0; }
     while (got < want && (int)got < IS.n) { if (o && cb >= 16) { u32 p = o + got * cb; wr32(p, IS.q[got].ofs); wr32(p + 4, IS.q[got].data); wr32(p + 8, vtime_ms()); wr32(p + 12, ++IS.seq); } got++; }
     if (!(ARG(4) & 1)) { IS.n -= (int)got; memmove(IS.q, IS.q + got, (size_t)IS.n * sizeof IS.q[0]); } wr32(pn, got); hle_ret(0);

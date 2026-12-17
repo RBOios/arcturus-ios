@@ -11,6 +11,8 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#include <errno.h>
+#include <string.h>
 #include <sys/mman.h>
 #endif
 
@@ -112,11 +114,27 @@ int emu_init(const char *game, const char *save, const char *font, FrontendCallb
 #ifdef _WIN32
         M = VirtualAlloc(NULL, MEM_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-        /* whole 4 GB guest range + guard is reserved so translated code needs no bounds checks */
+        /* whole 4 GB guest range + guard is reserved so translated code needs no bounds checks.
+           Some sandboxes (iOS) refuse the 4 GB reservation or the 512 MB commit; fall back to
+           just the guest range + guard, which the interpreter's bounds checks make safe. */
+        emu_log("[boot] guest memory: reserving 4 GB");
         M = mmap(NULL, 0x100010000ull, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (M == MAP_FAILED || mprotect(M + 0x10000, MEM_SIZE - 0x10000, PROT_READ | PROT_WRITE)) M = NULL;
+        if (M == MAP_FAILED) { emu_log("[boot] 4 GB mmap failed: %s", strerror(errno)); M = NULL; }
+        else if (mprotect(M + 0x10000, MEM_SIZE - 0x10000, PROT_READ | PROT_WRITE)) {
+            emu_log("[boot] 512 MB mprotect failed: %s", strerror(errno));
+            munmap(M, 0x100010000ull); M = NULL;
+        }
+        if (!M) {
+            size_t sz = (size_t)MEM_SIZE + 0x10000;
+            M = mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (M == MAP_FAILED) { emu_log("[boot] fallback mmap failed: %s", strerror(errno)); M = NULL; }
+            else if (mprotect(M + 0x10000, MEM_SIZE - 0x10000, PROT_READ | PROT_WRITE)) {
+                emu_log("[boot] fallback mprotect failed: %s", strerror(errno));
+                munmap(M, sz); M = NULL;
+            } else emu_log("[boot] guest memory: fallback reservation");
+        }
 #endif
-        if (!M) { snprintf(err, errlen, "out of memory"); return 0; }
+        if (!M) { snprintf(err, errlen, "out of memory (guest memory)"); return 0; }
     } else {
 #ifdef _WIN32
         memset(M, 0, MEM_SIZE);
@@ -124,15 +142,29 @@ int emu_init(const char *game, const char *save, const char *font, FrontendCallb
         madvise(M + 0x10000, MEM_SIZE - 0x10000, MADV_DONTNEED);
 #endif
     }
-    if (!vfs_init(game, err, errlen)) return 0;
+    emu_log("[boot] vfs_init %s", game);
+    if (!vfs_init(game, err, errlen)) { emu_log("[boot] vfs_init failed: %s", err); return 0; }
+    emu_log("[boot] core init");
     cpu_init(); hle_init(); kernel_init(); user_init(); ddraw_init(); winmm_init(); media_init(); input_init();
-    if (!jit_init()) cpu_use_jit = 0;
+    emu_log("[boot] jit_init (cpu_use_jit=%d)", cpu_use_jit);
+    if (cpu_use_jit && !jit_init()) cpu_use_jit = 0;
+    emu_log("[boot] jit %s", cpu_use_jit ? "on" : "off (interpreter)");
     char exe[64] = ""; for (int i = 0; vfs_exe_names[i]; i++) { snprintf(exe, sizeof exe, "C:\\ARCTURUS\\%s", vfs_exe_names[i]); if (vfs_stat(vfs_exe_names[i], NULL) == 1) break; }
-    if (mod_load(exe) != EXE_BASE) { snprintf(err, errlen, "cannot load %s", exe); return 0; }
-    C.r[ESP] = STACK_HI - 0x100; push32(0); C.eip = EXE_BASE + mod_by_addr(EXE_BASE)->entry; extern void ddraw_hooks(void); ddraw_hooks(); extern void talk_init(void); talk_init();
+    emu_log("[boot] loading %s", exe);
+    if (mod_load(exe) != EXE_BASE) { snprintf(err, errlen, "cannot load %s", exe); emu_log("[boot] mod_load failed"); return 0; }
+    C.r[ESP] = STACK_HI - 0x100; push32(0); C.eip = EXE_BASE + mod_by_addr(EXE_BASE)->entry; extern void ddraw_hooks(void); ddraw_hooks(); extern void talk_init(void); talk_init(); extern void uifix_init(void); uifix_init();
     return 1;
 }
-void emu_start(void) { if (thr_started) return; emu_quit = 0; thr_started = !pthread_create(&thr, NULL, thread_fn, NULL); }
+void emu_start(void) {
+    if (thr_started) return; emu_quit = 0;
+    /* iOS gives secondary threads a 512 KB stack; the interpreter + HLE recursion
+       wants far more (Android/Linux default to 8 MB). Ask for 64 MB explicitly. */
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+    int r = pthread_create(&thr, &at, thread_fn, NULL); pthread_attr_destroy(&at);
+    if (r) { emu_log("[boot] emu thread create failed: %s", strerror(r)); r = pthread_create(&thr, NULL, thread_fn, NULL); }
+    thr_started = !r;
+    emu_log("[boot] emu_start: thread %s", thr_started ? "running" : "FAILED");
+}
 void emu_shutdown(void) { if (!thr_started) return; emu_quit = 1; emu_pause_req = 0; emu_exit_req = 1; cpu_halt("shutdown"); pthread_join(thr, NULL); thr_started = 0; }
 
 int emu_need_index(void) { return vfs_need_index(); }

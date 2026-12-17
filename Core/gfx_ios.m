@@ -85,6 +85,7 @@ static GLuint sh(GLenum t, const char *s) { GLuint h = glCreateShader(t); glShad
 
 int gfx_ready(void) {
     if (up) return 1; if (failed) return 0; failed = 1;
+    emu_log("[boot] gfx_ready: creating EAGLContext on emu thread");
     EAGLSharegroup *sg = (__bridge EAGLSharegroup *)ios_gfx_sharegroup();
     ctx = sg ? [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3 sharegroup:sg]
              : [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES3];
@@ -100,7 +101,7 @@ int gfx_ready(void) {
     }
     u32 wh = 0xffffffffu; glGenTextures(1, &white); glBindTexture(GL_TEXTURE_2D, white); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &wh);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4); glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    make_targets(); failed = 0; up = 1; return 1;
+    make_targets(); failed = 0; up = 1; emu_log("[boot] gfx_ready ok"); return 1;
 }
 void gfx_set_scale(int s) { scale_req = s; }
 int  gfx_scale(void) { return S ? S : 1; }
