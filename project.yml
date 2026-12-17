@@ -39,13 +39,20 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: App/BridgingHeader.h
         CLANG_ENABLE_OBJC_ARC: YES
+        # The interpreter is the frame rate on iOS (no JIT): never let the
+        # C core fall back to the Release default -Os. LTO is left off:
+        # cpu.c is one translation unit already, and ThinLTO over the
+        # mixed Swift/ObjC/C target is a build risk for little gain.
+        GCC_OPTIMIZATION_LEVEL: "3"
         HEADER_SEARCH_PATHS:
           - $(SRCROOT)/App
           - $(SRCROOT)/Core
           - $(SRCROOT)/Core/indeo/compat
         OTHER_CFLAGS:
           - -std=gnu11
+          - -O3
           - -fno-strict-aliasing
+          - -fno-math-errno
           - -w
         OTHER_LDFLAGS:
           - -lz
