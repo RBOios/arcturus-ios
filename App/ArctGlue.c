@@ -39,6 +39,8 @@ int ios_emu_init(const char *game_path, const char *save_dir, char *err, int err
 
 int ios_cpu_use_jit(void) { return cpu_use_jit; }
 
+void ios_log_line(const char *s) { if (s) log_sink(s); }
+
 int ios_log_copy(char *buf, int cap) {
     pthread_mutex_lock(&log_mx);
     int n = log_len < cap - 1 ? log_len : cap - 1;

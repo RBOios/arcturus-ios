@@ -141,7 +141,10 @@ final class GameFont {
     @discardableResult
     func registerFont(at url: URL) -> String? {
         var error: Unmanaged<CFError>?
-        CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
+        if !CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error) {
+            NSLog("GameFont: register failed for %@ (%@)", url.lastPathComponent,
+                  String(describing: error?.takeRetainedValue()))
+        }
         guard let provider = CGDataProvider(url: url as CFURL),
               let font = CGFont(provider),
               let name = font.postScriptName as String?
@@ -150,9 +153,11 @@ final class GameFont {
     }
 
     func registerBundled() {
-        guard bundledFontName == nil,
-              let url = Bundle.main.url(forResource: "neodgm", withExtension: "ttf")
-        else { return }
+        guard bundledFontName == nil else { return }
+        guard let url = Bundle.main.url(forResource: "neodgm", withExtension: "ttf") else {
+            NSLog("GameFont: bundled neodgm.ttf not in the app bundle")
+            return
+        }
         bundledFontName = registerFont(at: url)
     }
 

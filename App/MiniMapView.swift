@@ -8,6 +8,9 @@ import UIKit
 /// The view's frame is the square box itself (set by the view controller).
 final class MiniMapView: UIView {
     var rotate = true { didSet { setNeedsDisplay() } }
+    /// Set once the core is running; polling before emu_init would read
+    /// guest memory that does not exist yet.
+    var coreRunning = false
 
     private struct Mark { var kind: Int; var x: Float; var z: Float; var name: String }
     private var mapImage: CGImage?
@@ -37,7 +40,7 @@ final class MiniMapView: UIView {
     }
 
     private func poll() {
-        guard !isHidden else { return }
+        guard coreRunning, !isHidden else { return }
         var s: [Float] = [0, 0, 0, 0]
         let ok = emu_minimap_state(&s) != 0
         let was = on

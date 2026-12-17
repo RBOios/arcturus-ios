@@ -75,8 +75,14 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private func slotURL(_ slot: Int) -> URL { stateURL("slot\(slot).sav") }
     private var autoURL: URL { stateURL("auto.sav") }
 
+    private func stage(_ name: String) {
+        ios_log_line("[boot] \(name)")
+        NSLog("boot: %@", name)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
+        stage("viewDidLoad")
         view.backgroundColor = .black
         view.isMultipleTouchEnabled = true
         title = "악튜러스 iOS"
@@ -101,16 +107,22 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         ])
 
         view.addSubview(minimap)
+        stage("glview+pad container")
         buildTopBar()
         buildPad()
+        stage("pad built")
         buildEditBar()
         buildOSD()
+        stage("fonts")
         GameFont.shared.registerBundled()
         GameFont.shared.loadCached()
         GameFont.shared.refreshUserFont()
+        stage("gamepad")
         wireGamepad()
+        stage("settings")
         applySettings()
         refreshStatus()
+        stage("ready, waiting for game")
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
 
         NotificationCenter.default.addObserver(self, selector: #selector(willResignActive),
@@ -191,7 +203,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         logView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         logView.textColor = .white
         logView.backgroundColor = UIColor(white: 0, alpha: 0.6)
-        logView.isHidden = true
+        logView.isHidden = false  // boot log until the game starts; toggle with the log button
         logView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(logView)
 
@@ -777,6 +789,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private func restartGame(saveFirst: Bool) {
         guard started, !restarting else { return }
         restarting = true
+        minimap.coreRunning = false
         statusLabel.text = "재시작 중…"
         emu_pad_release()
         let auto = autoURL
@@ -1071,6 +1084,8 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 self?.minimap.setNeedsDisplay()
             }
             DispatchQueue.main.async {
+                self.minimap.coreRunning = true
+                self.logView.isHidden = true
                 self.audio.start()
                 if self.prefs.mouseMode { emu_mouse_enable(1) }
                 // Auto-resume: pick up where the last session left off.

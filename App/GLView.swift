@@ -75,6 +75,7 @@ final class GLView: UIView {
             context = EAGLContext(api: .openGLES3, sharegroup: group)
         }
         if context == nil {
+            NSLog("GLView: no shared-group EAGLContext, trying a private one")
             context = EAGLContext(api: .openGLES3)
             if let group = context?.sharegroup {
                 ios_gfx_set_sharegroup(Unmanaged.passUnretained(group).toOpaque())
@@ -199,7 +200,7 @@ final class GLView: UIView {
     }
 
     @objc private func drawFrame() {
-        guard let context else { return }
+        guard let context else { return }  // no GLES3 context: stay black, never crash
         setupGL()
         EAGLContext.setCurrent(context)
         guard ensureRenderbuffer() else { return }
@@ -210,7 +211,7 @@ final class GLView: UIView {
 
         var fw: Int32 = 0, fh: Int32 = 0, isNew: Int32 = 0
         let tex = emu_view_frame(&fw, &fh, &isNew)
-        if tex != 0 && fw > 0 && fh > 0 {
+        if tex != 0 && fw > 0 && fh > 0 && program != 0 {
             // Viewport from pictureRect (points, top-left) into drawable pixels
             // (bottom-left origin).
             let r = pictureRect()
