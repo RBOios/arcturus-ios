@@ -4,12 +4,17 @@
 
 검토와 계획은 [PORTING.md](PORTING.md) 참고.
 
-## 현재 단계: 마일스톤 1 (헤드리스)
+## 현재 단계: 마일스톤 2 (화면·소리·패드)
 
-- `Core/` — 안드로이드판 C 코어 복사본. `gfx.c`(EGL/AHardwareBuffer)만
-  `gfx_ios_stub.c`(헤드리스 스텁)로 교체. 원본은 `gfx_android.c.txt`로 보관
-- `App/` — Swift 최소 UI: 게임 파일 가져오기, 시작, fps/CPU/로그 표시, 임시 패드 버튼 4개
-- 목적: 실기기에서 인터프리터 속도(JIT 불가)와 메모리 예약이 되는지 먼저 확인
+- `Core/` — 안드로이드판 C 코어 복사본. 렌더러는 `Core/gfx_ios.m`:
+  안드로이드 GLES3 렌더러에서 EGL/AHardwareBuffer만 EAGLContext +
+  공유 그룹 텍스처로 교체한 것. 원본은 `gfx_android.c.txt`로 보관
+- `App/GLView.swift` — 코어 프레임을 레터박스로 표시 (CADisplayLink)
+- `App/AudioOutput.swift` — AVAudioEngine으로 44.1kHz 스테레오 출력
+- `App/ViewController.swift` — 게임 파일 가져오기, 시작, 가상 패드
+  (방향키·결정·취소·카메라·ESC), fps/CPU/로그 오버레이
+- 마일스톤 1(헤드리스 스텁)은 GitHub Actions 빌드 성공, 서명 없는 IPA
+  생성까지 확인됐다. 실기기 속도·화면·소리 검수는 이 단계에서 한다
 
 ## 빌드 (GitHub Actions)
 

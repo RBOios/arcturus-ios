@@ -10,6 +10,10 @@ targets:
     sources:
       - path: App
       - path: Core
+    dependencies:
+      - sdk: OpenGLES.framework
+      - sdk: AVFoundation.framework
+      - sdk: QuartzCore.framework
     info:
       path: App/Info.plist
       properties:
@@ -31,7 +35,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.arctport.ios
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: App/BridgingHeader.h
+        CLANG_ENABLE_OBJC_ARC: YES
         HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/App
           - $(SRCROOT)/Core
           - $(SRCROOT)/Core/indeo/compat
         OTHER_CFLAGS:
