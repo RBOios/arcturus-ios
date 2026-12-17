@@ -22,6 +22,33 @@ final class GLView: UIView {
     private var texUniform: GLint = -1
     private var setupDone = false
 
+    /// 0 keep aspect, 1 integer multiple, 2 stretch (Android aspect setting).
+    var aspectMode = 0 { didSet { setNeedsDisplay() } }
+    /// Texture filtering: true = linear (smooth), false = nearest (sharp).
+    var linearFilter = true
+    /// The game's screen size, for the integer-multiple mode and touch mapping.
+    var gameSize = CGSize(width: 640, height: 480)
+
+    /// Where the picture sits inside this view, in points (top-left origin).
+    /// Touch input maps through this rect into game coordinates.
+    func pictureRect() -> CGRect {
+        let vw = bounds.width, vh = bounds.height
+        guard vw > 0, vh > 0, gameSize.width > 0, gameSize.height > 0 else { return bounds }
+        switch aspectMode {
+        case 1:
+            let k = max(1, min(Int(vw / gameSize.width), Int(vh / gameSize.height)))
+            let dw = gameSize.width * CGFloat(k), dh = gameSize.height * CGFloat(k)
+            return CGRect(x: (vw - dw) / 2, y: (vh - dh) / 2, width: dw, height: dh)
+        case 2:
+            return bounds
+        default:
+            let aspect = gameSize.width / gameSize.height
+            var dw = vw, dh = vw / aspect
+            if dh > vh { dh = vh; dw = vh * aspect }
+            return CGRect(x: (vw - dw) / 2, y: (vh - dh) / 2, width: dw, height: dh)
+        }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         commonInit()
@@ -184,18 +211,19 @@ final class GLView: UIView {
         var fw: Int32 = 0, fh: Int32 = 0, isNew: Int32 = 0
         let tex = emu_view_frame(&fw, &fh, &isNew)
         if tex != 0 && fw > 0 && fh > 0 {
-            // Letterbox: largest rect with the frame's aspect inside the drawable.
-            let dw = Double(drawableW), dh = Double(drawableH)
-            let aspect = Double(fw) / Double(fh)
-            var vw = dw, vh = dw / aspect
-            if vh > dh { vh = dh; vw = dh * aspect }
-            glViewport(GLint((dw - vw) / 2), GLint((dh - vh) / 2), GLsizei(vw), GLsizei(vh))
+            // Viewport from pictureRect (points, top-left) into drawable pixels
+            // (bottom-left origin).
+            let r = pictureRect()
+            let s = contentScaleFactor
+            glViewport(GLint(r.minX * s), GLint(CGFloat(drawableH) - r.maxY * s),
+                       GLsizei(r.width * s), GLsizei(r.height * s))
             glUseProgram(program)
             glBindVertexArray(vao)
             glActiveTexture(GLenum(GL_TEXTURE0))
             glBindTexture(GLenum(GL_TEXTURE_2D), GLuint(tex))
-            glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_MIN_FILTER), GL_LINEAR)
-            glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_MAG_FILTER), GL_LINEAR)
+            let filter: GLint = linearFilter ? GL_LINEAR : GL_NEAREST
+            glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_MIN_FILTER), filter)
+            glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_MAG_FILTER), filter)
             glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_WRAP_S), GL_CLAMP_TO_EDGE)
             glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_WRAP_T), GL_CLAMP_TO_EDGE)
             glUniform1i(texUniform, 0)

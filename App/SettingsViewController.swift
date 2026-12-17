@@ -1,0 +1,185 @@
+import UIKit
+
+/// Settings sheet mirroring the Android settings page (the parts that apply on iOS).
+/// Every change writes Prefs and calls onChange so the game screen applies it live;
+/// game resolution is the exception: the core reads it once at init.
+final class SettingsViewController: UIViewController {
+    var onChange: (() -> Void)?
+    private let prefs = Prefs.shared
+    private var valueLabels: [String: UILabel] = [:]
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = "설정"
+        view.backgroundColor = .systemBackground
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .done, target: self, action: #selector(close))
+
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 18
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: -20),
+            stack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor, constant: -24),
+            stack.widthAnchor.constraint(equalTo: scroll.widthAnchor, constant: -40),
+        ])
+
+        // 화면
+        stack.addArrangedSubview(header("화면"))
+        stack.addArrangedSubview(segmentedRow("게임 해상도 (다시 시작 필요)",
+            items: ["640", "800", "1024", "1280HD", "1280"], selected: prefs.gameRes) { [weak self] i in
+            self?.prefs.gameRes = i; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("그래픽 선명도",
+            items: ["1배", "2배", "3배", "4배"], selected: prefs.scale - 1) { [weak self] i in
+            self?.prefs.scale = i + 1; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("화면 비율",
+            items: ["비율 유지", "정수배", "늘리기"], selected: prefs.aspect) { [weak self] i in
+            self?.prefs.aspect = i; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("화면 필터",
+            items: ["선명하게", "부드럽게"], selected: prefs.filter) { [weak self] i in
+            self?.prefs.filter = i; self?.changed()
+        })
+
+        // 게임
+        stack.addArrangedSubview(header("게임"))
+        stack.addArrangedSubview(switchRow("미니맵", on: prefs.minimap) { [weak self] on in
+            self?.prefs.minimap = on; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("미니맵 방향",
+            items: ["북쪽 고정", "시점 따라 회전"], selected: prefs.minimapRotate) { [weak self] i in
+            self?.prefs.minimapRotate = i; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("NPC 대화 거리",
+            items: ["원작 그대로", "넓게", "아주 넓게"], selected: prefs.talkRange) { [weak self] i in
+            self?.prefs.talkRange = i; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("배속 배율",
+            items: ["2배", "3배", "4배", "6배", "8배"],
+            selected: [2, 3, 4, 6, 8].firstIndex(of: prefs.ffSpeed) ?? 1) { [weak self] i in
+            self?.prefs.ffSpeed = [2, 3, 4, 6, 8][i]; self?.changed()
+        })
+        stack.addArrangedSubview(switchRow("자동 이어하기", on: prefs.autoResume) { [weak self] on in
+            self?.prefs.autoResume = on; self?.changed()
+        })
+
+        // 소리
+        stack.addArrangedSubview(header("소리"))
+        stack.addArrangedSubview(stepperRow("음악 크기", key: "bgm", value: prefs.bgmVol, min: 0, max: 10, step: 1) { [weak self] v in
+            self?.prefs.bgmVol = v; self?.changed()
+        })
+        stack.addArrangedSubview(stepperRow("효과음 크기", key: "se", value: prefs.seVol, min: 0, max: 10, step: 1) { [weak self] v in
+            self?.prefs.seVol = v; self?.changed()
+        })
+
+        // 조작
+        stack.addArrangedSubview(header("조작"))
+        stack.addArrangedSubview(switchRow("가상 패드", on: prefs.padVisible) { [weak self] on in
+            self?.prefs.padVisible = on; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("가상 패드 크기",
+            items: ["작게", "보통", "크게"], selected: prefs.padSize) { [weak self] i in
+            self?.prefs.padSize = i; self?.changed()
+        })
+        stack.addArrangedSubview(stepperRow("가상 패드 투명도", key: "opacity", value: prefs.padOpacity,
+                                           min: 20, max: 100, step: 10, suffix: "%") { [weak self] v in
+            self?.prefs.padOpacity = v; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("왼쪽 조작",
+            items: ["십자키", "아날로그 스틱"], selected: prefs.leftStick ? 1 : 0) { [weak self] i in
+            self?.prefs.leftStick = i == 1; self?.changed()
+        })
+        stack.addArrangedSubview(switchRow("스틱으로 포인터 조작", on: prefs.mouseMode) { [weak self] on in
+            self?.prefs.mouseMode = on; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("포인터 속도",
+            items: ["느리게", "보통", "빠르게"], selected: prefs.cursorSpeed) { [weak self] i in
+            self?.prefs.cursorSpeed = i; self?.changed()
+        })
+    }
+
+    @objc private func close() { dismiss(animated: true) }
+    private func changed() { onChange?() }
+
+    // MARK: - Rows
+
+    private func header(_ text: String) -> UILabel {
+        let l = UILabel()
+        l.text = text
+        l.font = .preferredFont(forTextStyle: .headline)
+        return l
+    }
+
+    private func row(_ title: String, _ control: UIView) -> UIView {
+        let l = UILabel()
+        l.text = title
+        l.font = .preferredFont(forTextStyle: .body)
+        l.numberOfLines = 2
+        let s = UIStackView(arrangedSubviews: [l, control])
+        s.axis = .vertical
+        s.spacing = 6
+        s.alignment = .fill
+        return s
+    }
+
+    private func segmentedRow(_ title: String, items: [String], selected: Int,
+                              action: @escaping (Int) -> Void) -> UIView {
+        let seg = UISegmentedControl(items: items)
+        seg.selectedSegmentIndex = min(max(0, selected), items.count - 1)
+        seg.addAction(UIAction { [weak seg] _ in action(seg?.selectedSegmentIndex ?? 0) }, for: .valueChanged)
+        return row(title, seg)
+    }
+
+    private func switchRow(_ title: String, on: Bool, action: @escaping (Bool) -> Void) -> UIView {
+        let l = UILabel()
+        l.text = title
+        l.font = .preferredFont(forTextStyle: .body)
+        let sw = UISwitch()
+        sw.isOn = on
+        sw.addAction(UIAction { [weak sw] _ in action(sw?.isOn ?? false) }, for: .valueChanged)
+        let s = UIStackView(arrangedSubviews: [l, sw])
+        s.axis = .horizontal
+        s.alignment = .center
+        return s
+    }
+
+    private func stepperRow(_ title: String, key: String, value: Int, min: Int, max: Int,
+                            step: Int, suffix: String = "", action: @escaping (Int) -> Void) -> UIView {
+        let l = UILabel()
+        l.text = title
+        l.font = .preferredFont(forTextStyle: .body)
+        let v = UILabel()
+        v.text = "\(value)\(suffix)"
+        v.font = .monospacedDigitSystemFont(ofSize: 16, weight: .regular)
+        v.textAlignment = .right
+        valueLabels[key] = v
+        let st = UIStepper()
+        st.minimumValue = Double(min)
+        st.maximumValue = Double(max)
+        st.stepValue = Double(step)
+        st.value = Double(value)
+        st.addAction(UIAction { _ in
+            let n = Int(st.value)
+            v.text = "\(n)\(suffix)"
+            action(n)
+        }, for: .valueChanged)
+        let s = UIStackView(arrangedSubviews: [l, v, st])
+        s.axis = .horizontal
+        s.spacing = 12
+        s.alignment = .center
+        return s
+    }
+}
