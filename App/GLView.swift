@@ -1,0 +1,207 @@
+import UIKit
+import OpenGLES
+import QuartzCore
+
+/// Presents the newest core frame. The core renders into slot textures in the sharegroup
+/// shared with this view's context (see Core/gfx_ios.m); emu_view_frame hands over the
+/// texture name, and this view blits it as a letterboxed full-screen quad.
+/// Framebuffer orientation: v = 1 is the top of the game screen.
+final class GLView: UIView {
+    override class var layerClass: AnyClass { CAEAGLLayer.self }
+    private var eaglLayer: CAEAGLLayer { layer as! CAEAGLLayer }
+
+    private var context: EAGLContext?
+    private var displayLink: CADisplayLink?
+    private var framebuffer: GLuint = 0
+    private var renderbuffer: GLuint = 0
+    private var drawableW: GLint = 0
+    private var drawableH: GLint = 0
+    private var program: GLuint = 0
+    private var vao: GLuint = 0
+    private var vbo: GLuint = 0
+    private var texUniform: GLint = -1
+    private var setupDone = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        commonInit()
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+
+    private func commonInit() {
+        backgroundColor = .black
+        isOpaque = true
+        contentScaleFactor = UIScreen.main.scale
+        eaglLayer.isOpaque = true
+        eaglLayer.contentsScale = contentScaleFactor
+        eaglLayer.drawableProperties = [
+            kEAGLDrawablePropertyRetainedBacking: false,
+            kEAGLDrawablePropertyColorFormat: kEAGLColorFormatRGBA8,
+        ]
+        // Join the core's sharegroup (created on demand by the getter), so slot
+        // textures produced on the emulation thread are valid in this context.
+        if let ptr = ios_gfx_sharegroup() {
+            let group = Unmanaged<EAGLSharegroup>.fromOpaque(ptr).takeUnretainedValue()
+            context = EAGLContext(api: .openGLES3, sharegroup: group)
+        }
+        if context == nil {
+            context = EAGLContext(api: .openGLES3)
+            if let group = context?.sharegroup {
+                ios_gfx_set_sharegroup(Unmanaged.passUnretained(group).toOpaque())
+            }
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            if let scale = window?.screen.scale {
+                contentScaleFactor = scale
+                eaglLayer.contentsScale = scale
+            }
+            startDisplayLink()
+        } else {
+            stopDisplayLink()
+        }
+    }
+
+    private func startDisplayLink() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(drawFrame))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    // MARK: - GL setup
+
+    private func compileShader(_ type: GLenum, _ source: String) -> GLuint {
+        let shader = glCreateShader(type)
+        var src: UnsafePointer<GLchar>? = (source as NSString).utf8String
+        glShaderSource(shader, 1, &src, nil)
+        glCompileShader(shader)
+        var ok: GLint = 0
+        glGetShaderiv(shader, GLenum(GL_COMPILE_STATUS), &ok)
+        if ok == 0 {
+            var log = [GLchar](repeating: 0, count: 512)
+            glGetShaderInfoLog(shader, GLsizei(log.count), nil, &log)
+            NSLog("GLView shader: %@", String(cString: log))
+        }
+        return shader
+    }
+
+    private func setupGL() {
+        guard !setupDone, let context else { return }
+        EAGLContext.setCurrent(context)
+        let vs = """
+        #version 300 es
+        layout(location=0) in vec2 pos;
+        layout(location=1) in vec2 uv;
+        out vec2 vuv;
+        void main() { vuv = uv; gl_Position = vec4(pos, 0.0, 1.0); }
+        """
+        let fs = """
+        #version 300 es
+        precision highp float;
+        in vec2 vuv;
+        out vec4 o;
+        uniform sampler2D tex;
+        void main() { o = texture(tex, vuv); }
+        """
+        program = glCreateProgram()
+        glAttachShader(program, compileShader(GLenum(GL_VERTEX_SHADER), vs))
+        glAttachShader(program, compileShader(GLenum(GL_FRAGMENT_SHADER), fs))
+        glLinkProgram(program)
+        var ok: GLint = 0
+        glGetProgramiv(program, GLenum(GL_LINK_STATUS), &ok)
+        if ok == 0 { NSLog("GLView: program link failed") }
+        texUniform = glGetUniformLocation(program, "tex")
+
+        // Triangle strip: pos.xy, uv. v = 1 is the top of the game screen.
+        let verts: [GLfloat] = [
+            -1, -1, 0, 0,
+             1, -1, 1, 0,
+            -1,  1, 0, 1,
+             1,  1, 1, 1,
+        ]
+        glGenVertexArrays(1, &vao)
+        glBindVertexArray(vao)
+        glGenBuffers(1, &vbo)
+        glBindBuffer(GLenum(GL_ARRAY_BUFFER), vbo)
+        verts.withUnsafeBufferPointer { buf in
+            glBufferData(GLenum(GL_ARRAY_BUFFER), GLsizeiptr(verts.count * MemoryLayout<GLfloat>.size),
+                         buf.baseAddress, GLenum(GL_STATIC_DRAW))
+        }
+        let stride = GLsizei(4 * MemoryLayout<GLfloat>.size)
+        glVertexAttribPointer(0, 2, GLenum(GL_FLOAT), GLboolean(0), stride, nil)
+        glEnableVertexAttribArray(0)
+        glVertexAttribPointer(1, 2, GLenum(GL_FLOAT), GLboolean(0), stride,
+                              UnsafeRawPointer(bitPattern: 2 * MemoryLayout<GLfloat>.size))
+        glEnableVertexAttribArray(1)
+
+        glGenFramebuffers(1, &framebuffer)
+        glGenRenderbuffers(1, &renderbuffer)
+        setupDone = true
+    }
+
+    /// (Re)allocates the renderbuffer when the drawable size changed. Returns false
+    /// while the view has no size yet.
+    private func ensureRenderbuffer() -> Bool {
+        let wantW = GLint((bounds.width * contentScaleFactor).rounded())
+        let wantH = GLint((bounds.height * contentScaleFactor).rounded())
+        guard wantW > 0, wantH > 0 else { return false }
+        if wantW == drawableW && wantH == drawableH { return true }
+        guard let context else { return false }
+        glBindFramebuffer(GLenum(GL_FRAMEBUFFER), framebuffer)
+        glBindRenderbuffer(GLenum(GL_RENDERBUFFER), renderbuffer)
+        context.renderbufferStorage(Int(GL_RENDERBUFFER), from: eaglLayer)
+        glFramebufferRenderbuffer(GLenum(GL_FRAMEBUFFER), GLenum(GL_COLOR_ATTACHMENT0),
+                                  GLenum(GL_RENDERBUFFER), renderbuffer)
+        var w: GLint = 0, h: GLint = 0
+        glGetRenderbufferParameteriv(GLenum(GL_RENDERBUFFER), GLenum(GL_RENDERBUFFER_WIDTH), &w)
+        glGetRenderbufferParameteriv(GLenum(GL_RENDERBUFFER), GLenum(GL_RENDERBUFFER_HEIGHT), &h)
+        drawableW = w
+        drawableH = h
+        return w > 0 && h > 0
+    }
+
+    @objc private func drawFrame() {
+        guard let context else { return }
+        setupGL()
+        EAGLContext.setCurrent(context)
+        guard ensureRenderbuffer() else { return }
+        glBindFramebuffer(GLenum(GL_FRAMEBUFFER), framebuffer)
+        glViewport(0, 0, GLsizei(drawableW), GLsizei(drawableH))
+        glClearColor(0, 0, 0, 1)
+        glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
+
+        var fw: Int32 = 0, fh: Int32 = 0, isNew: Int32 = 0
+        let tex = emu_view_frame(&fw, &fh, &isNew)
+        if tex != 0 && fw > 0 && fh > 0 {
+            // Letterbox: largest rect with the frame's aspect inside the drawable.
+            let dw = Double(drawableW), dh = Double(drawableH)
+            let aspect = Double(fw) / Double(fh)
+            var vw = dw, vh = dw / aspect
+            if vh > dh { vh = dh; vw = dh * aspect }
+            glViewport(GLint((dw - vw) / 2), GLint((dh - vh) / 2), GLsizei(vw), GLsizei(vh))
+            glUseProgram(program)
+            glBindVertexArray(vao)
+            glActiveTexture(GLenum(GL_TEXTURE0))
+            glBindTexture(GLenum(GL_TEXTURE_2D), GLuint(tex))
+            glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_MIN_FILTER), GL_LINEAR)
+            glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_MAG_FILTER), GL_LINEAR)
+            glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_WRAP_S), GL_CLAMP_TO_EDGE)
+            glTexParameteri(GLenum(GL_TEXTURE_2D), GLenum(GL_TEXTURE_WRAP_T), GL_CLAMP_TO_EDGE)
+            glUniform1i(texUniform, 0)
+            glDrawArrays(GLenum(GL_TRIANGLE_STRIP), 0, 4)
+        }
+        glBindRenderbuffer(GLenum(GL_RENDERBUFFER), renderbuffer)
+        context.presentRenderbuffer(Int(GL_RENDERBUFFER))
+    }
+}
