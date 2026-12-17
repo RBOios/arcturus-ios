@@ -6,6 +6,9 @@
 #include "user.h"
 #include <stdlib.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -160,6 +163,11 @@ void emu_start(void) {
     /* iOS gives secondary threads a 512 KB stack; the interpreter + HLE recursion
        wants far more (Android/Linux default to 8 MB). Ask for 64 MB explicitly. */
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+#ifdef __APPLE__
+    /* the emulation thread is the frame rate: keep it on the fast cores,
+       ahead of background work (it still sleeps in vblank waits) */
+    pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     int r = pthread_create(&thr, &at, thread_fn, NULL); pthread_attr_destroy(&at);
     if (r) { emu_log("[boot] emu thread create failed: %s", strerror(r)); r = pthread_create(&thr, NULL, thread_fn, NULL); }
     thr_started = !r;

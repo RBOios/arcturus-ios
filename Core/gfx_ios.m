@@ -39,9 +39,13 @@ void *ios_gfx_sharegroup(void) {
 }
 
 /* ---------------- targets ---------------- */
-static volatile int scale_req = 2; static int S; static GLuint fbo, ctex, dtex, sfbo, stex, tfbo, ttex;       /* sfbo: GWxGH for read back, tfbo: 640x480 for thumbnails */
+static volatile int scale_req = 1;   /* Android default; Prefs overrides at start */ static int S; static GLuint fbo, ctex, dtex, sfbo, stex, tfbo, ttex;       /* sfbo: GWxGH for read back, tfbo: 640x480 for thumbnails */
 #define NSLOT 4
-typedef struct { GLuint tex, fbo; int w, h; } Slot;   /* plain texture in the shared group; the UI samples it as-is */
+typedef struct { GLuint tex, fbo; int w, h; GLsync fence; } Slot;   /* plain texture in the shared group; the UI samples it as-is.
+   fence: signalled when the blit into the slot has finished on the GPU. The UI
+   glWaitSyncs it before sampling (GPU-side wait, no CPU stall either side),
+   which replaces the old glFinish() that blocked the emulation thread every
+   flip until the whole frame was rendered. */
 static Slot slot[NSLOT]; static pthread_mutex_t smx = PTHREAD_MUTEX_INITIALIZER;
 static int latest = -1, held = -1, held_prev = -1; static u32 frame_no;
 static GLuint mktex(int w, int h, GLenum ifmt) { GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glTexStorage2D(GL_TEXTURE_2D, 1, ifmt, w, h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); return t; }
@@ -58,7 +62,8 @@ static void make_targets(void) {
 }
 static int slot_size(Slot *s, int w, int h) {
     if (s->tex && s->w == w && s->h == h) return 1;
-    if (s->tex) { glDeleteFramebuffers(1, &s->fbo); glDeleteTextures(1, &s->tex); s->tex = s->fbo = 0; }
+    if (s->tex) { if (s->fence) { glClientWaitSync(s->fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100000000); glDeleteSync(s->fence); s->fence = NULL; }
+                  glDeleteFramebuffers(1, &s->fbo); glDeleteTextures(1, &s->tex); s->tex = s->fbo = 0; }
     s->tex = mktex(w, h, GL_RGBA8);
     glGenFramebuffers(1, &s->fbo); glBindFramebuffer(GL_FRAMEBUFFER, s->fbo); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
     int ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; if (!ok) emu_log("gfx: slot target incomplete"); s->w = w; s->h = h; return ok;
@@ -241,7 +246,12 @@ void gfx_flip(void) {
     pthread_mutex_unlock(&smx);
     Slot *s = &slot[k]; if (!slot_size(s, w, h)) return;
     glDisable(GL_SCISSOR_TEST); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo); glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFinish();   /* no fence sync across EAGL contexts: finish before the UI may sample the slot */
+    /* Publish without waiting for the GPU: the slot is never the one the UI
+       holds (or held last), and the fence orders the UI's sampling after
+       this blit. Only if fences are unavailable do we fall back to finishing. */
+    if (s->fence) glDeleteSync(s->fence);
+    s->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (s->fence) glFlush(); else glFinish();
     pthread_mutex_lock(&smx); latest = k; frame_no++;
     pthread_mutex_unlock(&smx);
     gfx_service(); if (scale_req != S) make_targets();
@@ -272,5 +282,9 @@ int emu_view_frame(int *w, int *h, int *is_new) {
     view_tick();
     pthread_mutex_lock(&smx); if (latest < 0) { pthread_mutex_unlock(&smx); return 0; }
     if (held != latest) { held_prev = held; held = latest; } *is_new = seen_frame != frame_no; seen_frame = frame_no;
-    Slot *s = &slot[held]; *w = s->w; *h = s->h; GLuint t = s->tex; pthread_mutex_unlock(&smx); return (int)t;
+    Slot *s = &slot[held]; *w = s->w; *h = s->h; GLuint t = s->tex; GLsync fence = s->fence; s->fence = NULL; pthread_mutex_unlock(&smx);
+    /* Called with the UI context current: make its GPU wait for the blit
+       that filled this slot, instead of the emulation thread waiting. */
+    if (fence) { glWaitSync(fence, 0, GL_TIMEOUT_IGNORED); glDeleteSync(fence); }
+    return (int)t;
 }
