@@ -13,6 +13,14 @@
 #include <setjmp.h>
 #include <sys/mman.h>
 #include <math.h>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+static inline void jit_clear_cache(void *start, void *end) {
+    sys_icache_invalidate(start, (size_t)((char *)end - (char *)start));
+}
+#else
+#define jit_clear_cache(start, end) __builtin___clear_cache((char *)(start), (char *)(end))
+#endif
 
 #define CACHE_SIZE (64u << 20)
 static u32 *cc_base, *cc, *cc_end, *cc_start;         /* code cache */
@@ -637,7 +645,7 @@ static Blk *translate(u32 eip, u32 tp) {
     ncomp = ci; if (!closed) { if (scan_live(endpc)) flags_flush(); emit_exit(endpc, 0); }
     for (int i = 0; i < nstub; i++) { Stub *s = &stubs[i]; here(s->from); top = s->top; if (s->flush) { fl_state = 1; fl_dirty = 1; fl_pol = s->pol; flags_flush(); } emit_exit(s->target, s->isb); }
     b->end = cc; b->next = bt[(eip ^ tp) & 0xffff]; bt[(eip ^ tp) & 0xffff] = b;
-    __builtin___clear_cache((char *)b->host, (char *)cc);
+    jit_clear_cache((char *)b->host, (char *)cc);
     return b;
 }
 
@@ -700,7 +708,7 @@ void jit_exec(void) {
         u32 eip = C.eip, tp = C.ftop & 7; Blk *b = find(eip, tp); u32 link = C.jit_link;
         if (!b) { int n0 = nblk; b = translate(eip, tp); if (!b) break; if (nblk <= n0) link = 0; }
         C.jit_link = 0;
-        if (link) { u32 *p = cc_base + link - 1; *p = 0x14000000 | ((u32)(b->host - p) & 0x3ffffff); __builtin___clear_cache((char *)p, (char *)(p + 1)); }
+        if (link) { u32 *p = cc_base + link - 1; *p = 0x14000000 | ((u32)(b->host - p) & 0x3ffffff); jit_clear_cache((char *)p, (char *)(p + 1)); }
 #ifdef JIT_VERIFY
         if (!vt_) vt_ = calloc(capblk, sizeof(VT)); if (!vt_[b - bpool].pc) { VT *v = &vt_[b - bpool]; v->n = 0; v->pc = malloc(nins * 4); for (int i = 0; i < ncomp; i++) v->pc[v->n++] = ins[i].eip; }
         verify_run(b); continue;
@@ -741,7 +749,7 @@ int jit_init(void) {
         if (cc_base == MAP_FAILED) { cc_base = NULL; emu_log("jit: no executable memory"); return 0; }
         cc_end = cc_base + CACHE_SIZE / 4; jc = calloc(65536, sizeof(JC)); capblk = 200000; bpool = malloc(capblk * sizeof(Blk));
         struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_segv; sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER; sigaction(SIGSEGV, &sa, &old_segv); sigaction(SIGBUS, &sa, &old_bus);
-        cc = cc_base; build_stubs(); cc_start = cc; __builtin___clear_cache((char *)cc_base, (char *)cc);
+        cc = cc_base; build_stubs(); cc_start = cc; jit_clear_cache((char *)cc_base, (char *)cc);
     }
     jit_flush(); C.jit_jc = jc; return 1;
 }
