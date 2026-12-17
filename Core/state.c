@@ -1,0 +1,112 @@
+/* save states: CPU + registered HLE structs + all non-zero guest pages (fast LZ) */
+#include "emu.h"
+#include "state.h"
+#include <stdlib.h>
+#include <pthread.h>
+
+typedef struct { char name[16]; void *ptr; u32 size; } Region;
+static Region regions[16]; static int nregions;
+static void (*onload[8])(void); static int nonload;
+static volatile int req, result; static char req_path[1024];
+static pthread_mutex_t smx = PTHREAD_MUTEX_INITIALIZER;
+
+void state_register(const char *name, void *ptr, u32 size) {
+    for (int i = 0; i < nregions; i++) if (!strcmp(regions[i].name, name)) { regions[i].ptr = ptr; regions[i].size = size; return; }
+    snprintf(regions[nregions].name, 16, "%s", name); regions[nregions].ptr = ptr; regions[nregions].size = size; nregions++;
+}
+void state_on_load(void (*fn)(void)) { for (int i = 0; i < nonload; i++) if (onload[i] == fn) return; onload[nonload++] = fn; }
+int state_pending(void) { return req != 0; }
+
+extern void vtime_set(double vt); extern void frame_snapshot(u32 *pix);
+extern int hle_names_size(void); extern void hle_names_save(void *p); extern void hle_names_load(const void *p, int n);
+
+/* tiny LZ: token = literal run / match, 64K window; tuned for speed */
+static int lz_pack(const u8 *s, int n, u8 *d) {
+    static u16 ht[8192]; memset(ht, 0xff, sizeof ht); u8 *o = d; int i = 0, lit = 0;
+    #define FLUSH(e) while (lit < (e)) { int r = (e) - lit; if (r > 127) r = 127; *o++ = (u8)r; memcpy(o, s + lit, r); o += r; lit += r; }
+    while (i + 8 <= n) {
+        u32 v; memcpy(&v, s + i, 4); u32 h = (v * 2654435761u) >> 19; int c = ht[h]; ht[h] = (u16)i;
+        if (c != 0xffff && c < i && !memcmp(s + c, s + i, 4)) {
+            int l = 4; while (i + l < n && l < 0x7fff && s[c + l] == s[i + l]) l++;
+            FLUSH(i); int dist = i - c;
+            *o++ = (u8)(0x80 | (l >> 8)); *o++ = (u8)l; *o++ = (u8)dist; *o++ = (u8)(dist >> 8);
+            i += l; lit = i;
+        } else i++;
+    }
+    FLUSH(n); return (int)(o - d);
+}
+static int lz_unpack(const u8 *s, int n, u8 *d, int cap) {
+    const u8 *e = s + n; int o = 0;
+    while (s < e) { int c = *s++; if (c < 0x80) { if (o + c > cap || s + c > e) return -1; memcpy(d + o, s, c); s += c; o += c; }
+        else { if (s + 3 > e) return -1; int l = (c & 0x7f) << 8 | s[0], dist = s[1] | s[2] << 8; s += 3; if (!dist || dist > o || o + l > cap) return -1; for (int k = 0; k < l; k++, o++) d[o] = d[o - dist]; } }
+    return o;
+}
+
+#define MAGIC 0x53435241u  /* ARCS */
+#define VERSION 1
+/* a state holds the game's screen buffers, so it only fits the screen size it was made with (640x480 keeps the old number) */
+#define SVER (VERSION + (GW == 640 && GH == 480 ? 0u : (u32)GW << 20 | (u32)GH << 8))
+#define CH 32768
+extern void winmm_presave(void);
+static int do_save(const char *path) {
+    winmm_presave();
+    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", path); FILE *f = fopen(tmp, "wb"); if (!f) return 0;
+    static char iob[1 << 18]; setvbuf(f, iob, _IOFBF, sizeof iob);
+    flags_sync();
+    u32 hdr[4] = { MAGIC, SVER, (u32)nregions, sizeof(CPU) }; fwrite(hdr, 4, 4, f);
+    static u32 pix[640 * 480]; frame_snapshot(pix); fwrite(pix, 4, 640 * 480, f);
+    double vt = vtime_msf(); fwrite(&vt, 8, 1, f); fwrite(&C, sizeof C, 1, f);
+    u32 ns = (u32)hle_names_size(); void *nb = malloc(ns); hle_names_save(nb); fwrite(&ns, 4, 1, f); fwrite(nb, 1, ns, f); free(nb);
+    for (int i = 0; i < nregions; i++) { fwrite(regions[i].name, 16, 1, f); fwrite(&regions[i].size, 4, 1, f); fwrite(regions[i].ptr, 1, regions[i].size, f); }
+    static const u8 zero[4096]; static u8 out[CH * 2];
+    for (u32 a = 0x10000; a < MEM_SIZE; a += CH) {
+        int nz = 0; for (u32 k = 0; k < CH && !nz; k += 4096) nz = memcmp(M + a + k, zero, 4096) != 0;
+        if (!nz) continue;
+        int n = lz_pack(M + a, CH, out); u32 h[2] = { a, (u32)n }; if (n >= CH) h[1] = 0x80000000u | CH;
+        fwrite(h, 4, 2, f); if (n >= CH) fwrite(M + a, 1, CH, f); else fwrite(out, 1, n, f);
+    }
+    u32 end[2] = { 0xffffffffu, 0 }; fwrite(end, 4, 2, f);
+    int ok = !ferror(f); if (fclose(f)) ok = 0; if (!ok) { remove(tmp); return 0; }
+    #ifdef _WIN32
+    remove(path);
+#endif
+    return rename(tmp, path) == 0;           /* POSIX rename replaces the old file in one step: a kill can never leave neither */
+}
+static int do_load(const char *path) {
+    FILE *f = fopen(path, "rb"); if (!f) return 0; u32 hdr[4]; int ok = 0; void *tmp[16] = { 0 }; u8 *nb = NULL;
+    static char iob[1 << 18]; setvbuf(f, iob, _IOFBF, sizeof iob);
+    if (fread(hdr, 4, 4, f) != 4 || hdr[0] != MAGIC || hdr[1] != SVER || hdr[2] != (u32)nregions || hdr[3] != sizeof(CPU)) { emu_log("state: bad header"); goto done; }
+    fseek(f, 640 * 480 * 4, SEEK_CUR); double vt; CPU c; u32 ns;
+    if (fread(&vt, 8, 1, f) != 1 || fread(&c, sizeof c, 1, f) != 1 || fread(&ns, 4, 1, f) != 1 || ns > 1000000) goto done;
+    nb = malloc(ns); if (fread(nb, 1, ns, f) != ns) goto done;
+    for (int i = 0; i < nregions; i++) { char nm[16]; u32 sz; if (fread(nm, 16, 1, f) != 1 || fread(&sz, 4, 1, f) != 1 || strcmp(nm, regions[i].name) || sz != regions[i].size) { emu_log("state: region mismatch"); goto done; } tmp[i] = malloc(sz); if (fread(tmp[i], 1, sz, f) != sz) goto done; }
+    static u8 in[CH * 2]; u32 next = 0x10000; static const u8 zero[CH];
+    for (;;) {
+        u32 h[2]; if (fread(h, 4, 2, f) != 2) { emu_log("state: truncated"); cpu_halt("state file damaged"); goto done; }
+        u32 a = h[0] == 0xffffffffu ? MEM_SIZE : h[0]; if (a > MEM_SIZE) { cpu_halt("state file damaged"); goto done; }
+        for (; next < a; next += CH) if (memcmp(M + next, zero, CH)) memset(M + next, 0, CH);
+        if (a == MEM_SIZE) break;
+        if (h[1] & 0x80000000u) { if (fread(M + a, 1, CH, f) != CH) { cpu_halt("state file damaged"); goto done; } }
+        else { if (h[1] > sizeof in || fread(in, 1, h[1], f) != h[1] || lz_unpack(in, (int)h[1], M + a, CH) != CH) { cpu_halt("state file damaged"); goto done; } }
+        next = a + CH;
+    }
+    for (int i = 0; i < nregions; i++) memcpy(regions[i].ptr, tmp[i], regions[i].size);
+    hle_names_load(nb, (int)ns);
+    { void *jc = C.jit_jc; u64 sp = C.jit_sp; C = c; C.jit_jc = jc; C.jit_sp = sp; C.jit_link = 0; C.stop = 1; }
+    vtime_set(vt); jit_flush(); for (int i = 0; i < nonload; i++) onload[i](); ok = 1;
+done:
+    for (int i = 0; i < 16; i++) free(tmp[i]); free(nb); fclose(f); return ok;
+}
+int state_service(void) {
+    pthread_mutex_lock(&smx); int r = req; char path[1024]; snprintf(path, sizeof path, "%s", req_path); pthread_mutex_unlock(&smx);
+    if (!r) return 0;
+    u64 t = host_ms(); int ok = r == 1 ? do_save(path) : do_load(path); emu_log("state %s %s -> %s (%u ms)", r == 1 ? "save" : "load", path, ok ? "ok" : "FAIL", (u32)(host_ms() - t));
+    pthread_mutex_lock(&smx); req = 0; result = ok ? 1 : -1; pthread_mutex_unlock(&smx);
+    return r == 2 && ok;
+}
+int state_blocking(int kind, const char *path) {
+    pthread_mutex_lock(&smx); snprintf(req_path, sizeof req_path, "%s", path); result = 0; req = kind; pthread_mutex_unlock(&smx);
+    cpu_stop = 1; u64 t0 = host_ms(); while (req && host_ms() - t0 < 8000) host_sleep_us(2000);
+    pthread_mutex_lock(&smx); int r = result; if (req) { req = 0; r = -1; } pthread_mutex_unlock(&smx); return r == 1;
+}
+int state_peek_thumb(const char *path, u32 *pix) { FILE *f = fopen(path, "rb"); if (!f) return 0; u32 h[4]; int ok = fread(h, 4, 4, f) == 4 && h[0] == MAGIC && fread(pix, 4, 640 * 480, f) == 640 * 480; fclose(f); return ok; }

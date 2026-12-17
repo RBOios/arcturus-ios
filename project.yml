@@ -1,0 +1,44 @@
+name: ArctPort
+options:
+  bundleIdPrefix: com.arctport
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  ArctPort:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Core
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: 악튜러스
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: false
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.arctport.ios
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: App/BridgingHeader.h
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/Core
+          - $(SRCROOT)/Core/indeo/compat
+        OTHER_CFLAGS:
+          - -std=gnu11
+          - -fno-strict-aliasing
+          - -w
+        OTHER_LDFLAGS:
+          - -lz
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
