@@ -291,9 +291,9 @@ static void string_op(u8 op) {
 /* fild/fistp of a 64-bit integer is exact on a real x87 (64-bit mantissa); programs copy 8 bytes at a time that way.
    A double loses the low bits, so the integer a register was loaded from is kept beside it while the value is unchanged. */
 static s64 st_int[8]; static u8 st_exact;
-static void fpush(double v) { C.ftop = (C.ftop - 1) & 7; C.st[C.ftop] = v; st_exact &= ~(1u << C.ftop); }
-static double fpop(void) { double v = C.st[C.ftop]; C.ftop = (C.ftop + 1) & 7; return v; }
-static void fcom_set(double a, double b) {
+static inline __attribute__((always_inline)) void fpush(double v) { C.ftop = (C.ftop - 1) & 7; C.st[C.ftop] = v; st_exact &= ~(1u << C.ftop); }
+static inline __attribute__((always_inline)) double fpop(void) { double v = C.st[C.ftop]; C.ftop = (C.ftop + 1) & 7; return v; }
+static inline __attribute__((always_inline)) void fcom_set(double a, double b) {
     C.fsw &= ~0x4500;
     if (isnan(a) || isnan(b)) C.fsw |= 0x4500;
     else if (a < b) C.fsw |= 0x0100;
@@ -308,10 +308,10 @@ static double fround(double v) {
     default: return trunc(v);
     }
 }
-static float rdf32(u32 a) { u32 v = rd32(a); float f; memcpy(&f, &v, 4); return f; }
-static double rdf64(u32 a) { u64 v = (u64)rd32(a) | ((u64)rd32(a + 4) << 32); double d; memcpy(&d, &v, 8); return d; }
-static void wrf32(u32 a, float f) { u32 v; memcpy(&v, &f, 4); wr32(a, v); }
-static void wrf64(u32 a, double d) { u64 v; memcpy(&v, &d, 8); wr32(a, (u32)v); wr32(a + 4, (u32)(v >> 32)); }
+static inline __attribute__((always_inline)) float rdf32(u32 a) { u32 v = rd32(a); float f; memcpy(&f, &v, 4); return f; }
+static inline __attribute__((always_inline)) double rdf64(u32 a) { u64 v = (u64)rd32(a) | ((u64)rd32(a + 4) << 32); double d; memcpy(&d, &v, 8); return d; }
+static inline __attribute__((always_inline)) void wrf32(u32 a, float f) { u32 v; memcpy(&v, &f, 4); wr32(a, v); }
+static inline __attribute__((always_inline)) void wrf64(u32 a, double d) { u64 v; memcpy(&v, &d, 8); wr32(a, (u32)v); wr32(a + 4, (u32)(v >> 32)); }
 static double rdf80(u32 a) {
     u64 mant = (u64)rd32(a) | ((u64)rd32(a + 4) << 32); u16 se = rd16(a + 8);
     int sign = se >> 15; int e = se & 0x7fff;
@@ -331,7 +331,7 @@ static void wrf80(u32 a, double d) {
     wr32(a, (u32)mant); wr32(a + 4, (u32)(mant >> 32)); wr16(a + 8, se);
 }
 
-static void farith(int op, double *dst, double src) {
+static inline __attribute__((always_inline)) void farith(int op, double *dst, double src) {
     switch (op) {
     case 0: *dst += src; break;
     case 1: *dst *= src; break;
@@ -342,8 +342,94 @@ static void farith(int op, double *dst, double src) {
     }
 }
 
-static void x87(u8 op) {
+
+/* Fast path for the x87 forms that dominate the profile (fld/fstp m32,
+   fmul/fadd/fcomp m32, fiadd/fimul/fild, faddp/fmulp, fnstsw): inlined into
+   step() so they pay no call or farith switch.  Semantics are identical to
+   x87_slow() -- same double arithmetic, same fcom flags, same st_exact
+   handling via fpush().  Returns 0 with modrm decoded for the slow path. */
+static inline __attribute__((always_inline)) int x87_fast(u8 op) {
     decode_modrm();
+    int r = reg_;
+    if (mod_ != 3) {
+        switch (op) {
+        case 0xD9:
+            if (r == 0) { fpush(rdf32(ea)); return 1; }
+            if (r == 2) { wrf32(ea, (float)ST(0)); return 1; }
+            if (r == 3) { wrf32(ea, (float)fpop()); return 1; }
+            return 0;
+        case 0xD8: {
+            double v = rdf32(ea);
+            switch (r) {
+            case 0: ST(0) += v; return 1;
+            case 1: ST(0) *= v; return 1;
+            case 2: fcom_set(ST(0), v); return 1;
+            case 3: fcom_set(ST(0), v); fpop(); return 1;
+            case 4: ST(0) -= v; return 1;
+            case 5: ST(0) = v - ST(0); return 1;
+            case 6: ST(0) /= v; return 1;
+            default: ST(0) = v / ST(0); return 1;
+            }
+        }
+        case 0xDA: {
+            double v = (s32)rd32(ea);
+            switch (r) {
+            case 0: ST(0) += v; return 1;
+            case 1: ST(0) *= v; return 1;
+            case 2: fcom_set(ST(0), v); return 1;
+            case 3: fcom_set(ST(0), v); fpop(); return 1;
+            case 4: ST(0) -= v; return 1;
+            case 5: ST(0) = v - ST(0); return 1;
+            case 6: ST(0) /= v; return 1;
+            default: ST(0) = v / ST(0); return 1;
+            }
+        }
+        case 0xDB:
+            if (r == 0) { fpush((s32)rd32(ea)); return 1; }
+            return 0;
+        case 0xDD:
+            if (r == 0) { fpush(rdf64(ea)); return 1; }
+            if (r == 2) { wrf64(ea, ST(0)); return 1; }
+            if (r == 3) { wrf64(ea, fpop()); return 1; }
+            return 0;
+        case 0xDF:
+            if (r == 0) { fpush((s16)rd16(ea)); return 1; }
+            return 0;
+        default:
+            return 0;
+        }
+    }
+    int i = rm_;
+    switch (op) {
+    case 0xDE: /* ST(i) op= ST(0), then pop; /2,/3 are fcomp forms (slow) */
+        switch (r) {
+        case 0: ST(i) += ST(0); fpop(); return 1;
+        case 1: ST(i) *= ST(0); fpop(); return 1;
+        case 4: ST(i) = ST(0) - ST(i); fpop(); return 1;
+        case 5: ST(i) -= ST(0); fpop(); return 1;
+        case 6: ST(i) = ST(0) / ST(i); fpop(); return 1;
+        case 7: ST(i) /= ST(0); fpop(); return 1;
+        default: return 0;
+        }
+    case 0xDF:
+        if (modrm == 0xE0) { setr16(EAX, fsw_get()); return 1; }   /* fnstsw ax */
+        return 0;
+    case 0xD9:
+        if (r == 0) { double v = ST(i); fpush(v); return 1; }      /* fld st(i) */
+        return 0;
+    case 0xDD:
+        if (r == 2) { ST(i) = ST(0); return 1; }                   /* fst st(i) */
+        if (r == 3) { ST(i) = ST(0); fpop(); return 1; }           /* fstp st(i) */
+        if (r == 4) { fcom_set(ST(0), ST(i)); return 1; }          /* fucom */
+        if (r == 5) { fcom_set(ST(0), ST(i)); fpop(); return 1; }  /* fucomp */
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+/* Slow path: modrm already decoded by x87_fast(). */
+static void x87_slow(u8 op) {
     int r = reg_;
     if (mod_ != 3) {
         switch (op) {
@@ -726,7 +812,7 @@ static inline __attribute__((always_inline)) void step(void) {
             case 0xD2: decode_modrm(); wrm8((u8)shift(reg_, rm8(), R[ECX] & 0xff, 8)); break;
             case 0xD3: decode_modrm(); wrmv(shift(reg_, rmv(), R[ECX] & 0xff, VBITS)); break;
             case 0xD7: setr8(0, rd8(seg_base + R[EBX] + (R[EAX] & 0xff))); break;
-            case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: x87(op); break;
+            case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: if (!x87_fast(op)) x87_slow(op); break;
             case 0xE0: case 0xE1: case 0xE2: { s8 d = (s8)f8(); R[ECX]--; int z = (C.flags & F_ZF) != 0;
                 int take = R[ECX] != 0 && (op == 0xE2 || (op == 0xE1 && z) || (op == 0xE0 && !z));
                 if (take) C.eip += d; break; }

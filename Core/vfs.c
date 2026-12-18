@@ -237,7 +237,9 @@ int vfs_build_indexes(void) {
 /* ---------------- handles ---------------- */
 #define NDEC 24
 typedef struct { Inflater *z; u32 start, len, cap; u8 *buf; u32 tick; } Dec;   /* one segment between two checkpoints, decoded as far as needed */
-struct VFile { FILE *f; u64 off; u32 size; u8 *mem; Entry *e; Idx *x; Dec d[NDEC]; u32 tick; };
+struct VFile { FILE *f; u64 off; u32 size; u8 *mem; Entry *e; Idx *x; Dec d[NDEC]; u32 tick;
+    u8 *rc; u32 rc_pos, rc_len; };   /* read window: the game reads pak entries in ~44-byte pieces */
+#define RC_SIZE 65536
 VFile *vfs_open(const char *rel) {
     char hp[1200]; overlay_path(rel, hp, sizeof hp);
     struct stat st; VFile *v = NULL;
@@ -274,7 +276,7 @@ void vfs_close(VFile *v) {
     if (!v) return;
     pthread_mutex_lock(&vmx);
     if (v->f) fclose(v->f);
-    free(v->mem); for (int i = 0; i < NDEC; i++) { free(v->d[i].buf); if (v->d[i].z) { inf_close(v->d[i].z); free(v->d[i].z); } }
+    free(v->mem); free(v->rc); for (int i = 0; i < NDEC; i++) { free(v->d[i].buf); if (v->d[i].z) { inf_close(v->d[i].z); free(v->d[i].z); } }
     free(v);
     pthread_mutex_unlock(&vmx);
 }
@@ -308,6 +310,25 @@ u32 vfs_read(VFile *v, u32 pos, void *dst, u32 n) {
     pthread_mutex_lock(&vmx);
     u32 r;
     if (v->x) r = read_indexed(v, pos, dst, n);
+    else if (n < RC_SIZE) {
+        /* serve small reads from a per-handle window instead of a syscall
+           each; the handle is read-only, so the window cannot go stale
+           within its lifetime */
+        if (!v->rc) { v->rc = malloc(RC_SIZE); v->rc_len = 0; }
+        if (pos < v->rc_pos || pos + n > v->rc_pos + v->rc_len) {
+            u32 want = v->size - pos; if (want > RC_SIZE) want = RC_SIZE;
+            u32 got = 0;
+#ifdef _WIN32
+            fseeko(v->f, v->off + pos, SEEK_SET); got = (u32)fread(v->rc, 1, want, v->f);
+#else
+            ssize_t k; while (got < want && (k = pread(fileno(v->f), v->rc + got, want - got, (off_t)(v->off + pos + got))) > 0) got += (u32)k;
+#endif
+            v->rc_pos = pos; v->rc_len = got;
+        }
+        r = v->rc_len > pos - v->rc_pos ? v->rc_len - (pos - v->rc_pos) : 0;
+        if (r > n) r = n;
+        memcpy(dst, v->rc + (pos - v->rc_pos), r);
+    }
     else {
 #ifdef _WIN32
         fseeko(v->f, v->off + pos, SEEK_SET); r = (u32)fread(dst, 1, n, v->f);
