@@ -20,6 +20,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: 악튜러스
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: false
         UIRequiresFullScreen: true
