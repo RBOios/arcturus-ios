@@ -56,6 +56,10 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
             items: ["선명하게", "부드럽게"], selected: prefs.filter) { [weak self] i in
             self?.prefs.filter = i; self?.changed()
         })
+        stack.addArrangedSubview(segmentedRow("화면 위치",
+            items: ["가운데", "위쪽에 붙이기"], selected: prefs.place) { [weak self] i in
+            self?.prefs.place = i; self?.changed()
+        })
         stack.addArrangedSubview(segmentedRow("화면 방향",
             items: ["자동", "가로 고정", "세로 고정"], selected: prefs.orientation) { [weak self] i in
             self?.prefs.orientation = i; self?.changed()
@@ -69,6 +73,10 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         stack.addArrangedSubview(segmentedRow("미니맵 방향",
             items: ["북쪽 고정", "시점 따라 회전"], selected: prefs.minimapRotate) { [weak self] i in
             self?.prefs.minimapRotate = i; self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("미니맵 배율",
+            items: ["가까이", "보통", "넓게"], selected: prefs.minimapZoom) { [weak self] i in
+            self?.prefs.minimapZoom = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("NPC 대화 거리",
             items: ["원작 그대로", "넓게", "아주 넓게"], selected: prefs.talkRange) { [weak self] i in

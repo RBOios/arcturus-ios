@@ -155,7 +155,7 @@ int emu_init(const char *game, const char *save, const char *font, FrontendCallb
     char exe[64] = ""; for (int i = 0; vfs_exe_names[i]; i++) { snprintf(exe, sizeof exe, "C:\\ARCTURUS\\%s", vfs_exe_names[i]); if (vfs_stat(vfs_exe_names[i], NULL) == 1) break; }
     emu_log("[boot] loading %s", exe);
     if (mod_load(exe) != EXE_BASE) { snprintf(err, errlen, "cannot load %s", exe); emu_log("[boot] mod_load failed"); return 0; }
-    C.r[ESP] = STACK_HI - 0x100; push32(0); C.eip = EXE_BASE + mod_by_addr(EXE_BASE)->entry; extern void ddraw_hooks(void); ddraw_hooks(); hotfix_init(); extern void talk_init(void); talk_init(); extern void uifix_init(void); uifix_init();
+    C.r[ESP] = STACK_HI - 0x100; push32(0); C.eip = EXE_BASE + mod_by_addr(EXE_BASE)->entry; extern void ddraw_hooks(void); ddraw_hooks(); hotfix_init(); extern void talk_init(void); talk_init(); extern void uifix_init(void); uifix_init(); extern void bridge_init(void); bridge_init();
     return 1;
 }
 void emu_start(void) {
@@ -175,6 +175,7 @@ void emu_start(void) {
 }
 void emu_shutdown(void) { if (!thr_started) return; emu_quit = 1; emu_pause_req = 0; emu_exit_req = 1; cpu_halt("shutdown"); pthread_join(thr, NULL); thr_started = 0; }
 
+int emu_game_file(const char *rel, uint8_t **out) { u32 n; return vfs_load(rel, out, &n) ? (int)n : -1; }
 int emu_need_index(void) { return vfs_need_index(); }
 int emu_build_index(void) { return vfs_build_indexes(); }
 int emu_index_progress(void) { return vfs_index_progress; }

@@ -6,7 +6,7 @@ import GameController
 /// app functions.
 enum PadAction {
     static let ff = 3, ffToggle = 4, qsave = 5, qload = 6, slotPrev = 7, slotNext = 8
-    static let menu = 9, mouse = 10, minimap = 11
+    static let menu = 9, mouse = 10, minimap = 11, fullmap = 12, journal = 13
     static func pad(_ f: Int) -> Int { 100 + f }
 
     /// (action, Korean name) in the Android button-settings order.
@@ -15,7 +15,8 @@ enum PadAction {
         (pad(19), "다이어리 / 오른쪽 클릭"), (pad(17), "지역 지도 (F5)"),
         (pad(10), "마우스 왼쪽 버튼"), (pad(11), "마우스 오른쪽 버튼"),
         (mouse, "스틱으로 포인터 조작 켜기/끄기"), (ff, "배속"),
-        (minimap, "미니맵 켜기/끄기"), (qsave, "빠른 저장"), (qload, "빠른 불러오기"),
+        (minimap, "지도 (끄기→미니맵→전체)"), (fullmap, "전체 지도"), (journal, "퀘스트 일지"),
+        (qsave, "빠른 저장"), (qload, "빠른 불러오기"),
         (slotPrev, "이전 저장 슬롯"), (slotNext, "다음 저장 슬롯"), (menu, "앱 메뉴"),
         (pad(0), "이동 위"), (pad(3), "이동 아래"), (pad(1), "이동 왼쪽"), (pad(2), "이동 오른쪽"),
         (pad(6), "카메라 왼쪽 회전"), (pad(7), "카메라 오른쪽 회전"),

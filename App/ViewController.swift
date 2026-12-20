@@ -57,6 +57,20 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     private var restarting = false
     private var forceLoadAuto = false
+    /// Full map over the stopped game (Android minimap.isFull): any
+    /// button or screen tap closes it, the map button cycles on to off.
+    private var fullMapOpen = false
+    /// Quest journal sheet is up; the game stays paused under it.
+    private var journalOpen = false
+    /// Game saves are being exported/imported: input is ignored and the
+    /// game stays paused until the folders have been swapped whole.
+    private var transferring = false
+    /// An interrupted save swap could not be recovered at launch: do
+    /// not start the game over a half-replaced Save folder.
+    private var saveRecoveryFailed = false
+    /// Which picker is up, so a save zip is never mistaken for a game.
+    private enum PickerPurpose { case gameFolder, gameZip, saveImport }
+    private var pickerPurpose: PickerPurpose = .gameZip
 
     private let stateQueue = DispatchQueue(label: "arct.state")
     private var osdFade: DispatchWorkItem?
@@ -170,8 +184,25 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         // Like Android: once a game has been imported, launching the app
         // goes straight into it (auto-resume picks up where it left off).
         // With no game, the first-run screen is already up instead.
+        // An import interrupted mid-swap is put back before any save is
+        // opened (Android onCreate SaveTransfer.recover).
+        do {
+            try SaveTransfer.recover(cur: SaveTransfer.gameSaves(documents: documents),
+                                     old: SaveTransfer.importBackup(documents: documents))
+        } catch {
+            saveRecoveryFailed = true
+            stage("save recovery failed: \(error)")
+            DispatchQueue.main.async { [weak self] in
+                let alert = UIAlertController(
+                    title: "게임 세이브",
+                    message: "세이브 복구에 실패했습니다. 저장 공간을 확인하고 앱을 다시 열어 주세요.",
+                    preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "닫기", style: .default))
+                self?.present(alert, animated: true)
+            }
+        }
         refreshOverlay()
-        if resolvedGamePath != nil {
+        if resolvedGamePath != nil && !saveRecoveryFailed {
             stage("auto-start: game already imported")
             overlayCompact = true
             refreshOverlay()
@@ -414,6 +445,8 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         guard let a else { return dflt }
         switch a {
         case PadAction.minimap: return "지도"
+        case PadAction.fullmap: return "전체"
+        case PadAction.journal: return "일지"
         case PadAction.ff, PadAction.ffToggle: return "배속"
         case PadAction.menu: return "메뉴"
         case PadAction.qsave: return "저장"
@@ -495,6 +528,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private func layoutMinimap() {
         let pic = glView.pictureRect()
         guard pic.width > 0, pic.height > 0 else { return }
+        if fullMapOpen {
+            // The whole map over the picture (Android MiniMap full box).
+            minimap.frame = pic.insetBy(dx: 8, dy: 8)
+            return
+        }
         var size = min(pic.height * 0.36, min(pic.width * 0.3, 220))
         let m: CGFloat = 8
         let right = pic.maxX - m
@@ -511,9 +549,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private func applySettings() {
         glView.aspectMode = prefs.aspect
         glView.linearFilter = prefs.filter == 1
+        glView.placeTop = prefs.place == 1
         glView.gameSize = CGSize(width: gameW, height: gameH)
-        minimap.isHidden = !prefs.minimap
+        minimap.isHidden = !prefs.minimap && !fullMapOpen
         minimap.rotate = prefs.minimapRotate == 1
+        minimap.zoom = prefs.minimapZoom
         minimap.setNeedsDisplay()
         vpad.setSize(prefs.padSize)
         vpad.setOpacity(prefs.padOpacity)
@@ -536,6 +576,291 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         view.setNeedsLayout()
     }
 
+    // MARK: - Map cycle / full map / quest journal (Android v1.3.0)
+
+    /// One place decides whether the core runs: the user's pause, the
+    /// full map, the journal, a save transfer and the pad editor each
+    /// hold it stopped (Android setPause call sites).
+    private func updatePause() {
+        if started {
+            emu_set_pause(userPaused || fullMapOpen || journalOpen
+                          || transferring || vpad.isEditing ? 1 : 0)
+        }
+    }
+
+    private func releaseInput() {
+        if started { emu_pad_release() }
+        vpad.releaseAll()
+        ffHeld = false
+        updateFF()
+        virtualLeft = (0, 0)
+        virtualRight = (0, 0)
+    }
+
+    private func setMinimap(_ on: Bool) {
+        prefs.minimap = on
+        minimap.isHidden = !on && !fullMapOpen
+        showOSD(on ? "미니맵: 켜짐" : "미니맵: 꺼짐")
+        view.setNeedsLayout()
+    }
+
+    /// The map button: off, the small map, the whole map, off again
+    /// (where there is no whole map to show, on and off). Android nextMap.
+    private func nextMap() {
+        if fullMapOpen {
+            closeFullMap()
+            setMinimap(false)
+        } else if !prefs.minimap {
+            setMinimap(true)
+        } else if started && minimap.onField() {
+            openFullMap()
+        } else {
+            setMinimap(false)
+        }
+    }
+
+    /// The whole map over the stopped game, until any button or touch.
+    /// Closing returns to whatever map display was there before (the
+    /// minimap preference), Android openFullMap/closeFullMap.
+    private func openFullMap() {
+        guard started else { showOSD("게임이 실행 중이 아니야"); return }
+        guard !fullMapOpen, !transferring else { return }
+        guard minimap.onField() else {
+            showOSD("전체 지도는 걸어다닐 때 볼 수 있습니다")
+            return
+        }
+        releaseInput()
+        fullMapOpen = true
+        minimap.isHidden = false
+        minimap.setFull(true)
+        layoutMinimap()
+        updatePause()
+    }
+
+    private func closeFullMap() {
+        guard fullMapOpen else { return }
+        fullMapOpen = false
+        minimap.setFull(false)
+        minimap.isHidden = !prefs.minimap
+        layoutMinimap()
+        updatePause()
+    }
+
+    private func openJournal() {
+        guard started else { showOSD("게임이 실행 중이 아니야"); return }
+        guard !journalOpen, !transferring, !fullMapOpen else { return }
+        releaseInput()
+        journalOpen = true
+        updatePause()
+        // Present on the next runloop turn, like the menu: a pad button
+        // arrives inside the pad's touchesBegan.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.journalOpen, self.presentedViewController == nil else {
+                self?.journalOpen = false
+                self?.updatePause()
+                return
+            }
+            let vc = JournalViewController()
+            vc.load = { [weak self] in self?.readJournalPage()
+                ?? JournalViewController.page(from: nil) }
+            vc.onClose = { [weak self] in
+                self?.journalOpen = false
+                self?.updatePause()
+            }
+            self.present(UINavigationController(rootViewController: vc), animated: true)
+        }
+    }
+
+    private func readJournalPage() -> JournalViewController.Page {
+        var buf = [CChar](repeating: 0, count: 32768)
+        let n = Int(emu_quest_journal(&buf, Int32(buf.count)))
+        guard n > 0 else { return JournalViewController.page(from: nil) }
+        let bytes = buf[0..<min(n, buf.count)].map { UInt8(bitPattern: $0) }
+        return JournalViewController.page(from: CoreText.decodeCP949(bytes))
+    }
+
+    // MARK: - Game save export / import (Android TransferPage)
+    // Only the saves made in the game itself; the app's quick saves and
+    // auto save never enter the zip. Import replaces the whole Save
+    // folder, keeping the replaced set for one undo.
+
+    private func openSaveTransfer() {
+        guard !transferring, !fullMapOpen else { return }
+        let sheet = UIAlertController(
+            title: "게임 세이브 내보내기·가져오기",
+            message: "여관 등 게임 안에서 저장한 세이브만 옮깁니다.\n(앱의 빠른 저장과 자동 저장은 들어가지 않습니다)",
+            preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "내보내기 (zip 파일로 공유)", style: .default) { [weak self] _ in
+            self?.exportSaves()
+        })
+        sheet.addAction(UIAlertAction(title: "가져오기 (zip 파일 고르기)", style: .default) { [weak self] _ in
+            self?.pickSaveZip()
+        })
+        var isDir: ObjCBool = false
+        let backup = SaveTransfer.importBackup(documents: documents)
+        if FileManager.default.fileExists(atPath: backup.path, isDirectory: &isDir), isDir.boolValue {
+            sheet.addAction(UIAlertAction(title: "마지막 가져오기 되돌리기", style: .default) { [weak self] _ in
+                self?.confirmReplace(title: "가져오기 전 세이브로 되돌릴까요?",
+                                     what: "지금 세이브 전체가 이전 것으로 바뀝니다",
+                                     go: "되돌리기", next: backup, undo: true)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
+        anchorPopover(sheet)
+        present(sheet, animated: true)
+    }
+
+    /// A line to read and close; the game resumes when it is dismissed.
+    private func saveNote(_ message: String) {
+        let alert = UIAlertController(title: "게임 세이브", message: message,
+                                      preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "닫기", style: .default) { [weak self] _ in
+            self?.transferring = false
+            self?.updatePause()
+        })
+        anchorPopover(alert)
+        DispatchQueue.main.async { [weak self] in self?.present(alert, animated: true) }
+    }
+
+    private func beginTransfer() {
+        releaseInput()
+        transferring = true
+        updatePause()
+        showOSD("게임 세이브를 옮기는 중…")
+    }
+
+    private func exportSaves() {
+        guard started else { showOSD("게임이 실행 중이 아니야"); return }
+        guard !transferring else { return }
+        beginTransfer()
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyyMMdd_HHmm"
+        let zipURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arcturus_save_\(stamp.string(from: Date())).zip")
+        let savesDir = SaveTransfer.gameSaves(documents: documents)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var failure: String?
+            do {
+                _ = try SaveTransfer.export(
+                    get: { name in
+                        // A file as the game sees it, its own saves too.
+                        var out: UnsafeMutablePointer<UInt8>?
+                        let n = emu_game_file("save/" + name, &out)
+                        guard n >= 0, let out else { return nil }
+                        defer { free(out) }
+                        return Data(bytes: out, count: Int(n))
+                    },
+                    time: { name in
+                        (try? FileManager.default.attributesOfItem(
+                            atPath: savesDir.appendingPathComponent(name).path))?[.modificationDate] as? Date
+                    },
+                    to: zipURL)
+            } catch let e as SaveTransfer.Problem {
+                failure = e.message
+            } catch {
+                failure = "실패했습니다. 저장 공간과 파일을 확인해 주세요"
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let failure {
+                    try? FileManager.default.removeItem(at: zipURL)
+                    self.saveNote(failure)
+                    return
+                }
+                let share = UIActivityViewController(activityItems: [zipURL],
+                                                     applicationActivities: nil)
+                share.completionWithItemsHandler = { [weak self] _, _, _, _ in
+                    try? FileManager.default.removeItem(at: zipURL)
+                    self?.transferring = false
+                    self?.updatePause()
+                }
+                self.anchorPopover(share)
+                self.present(share, animated: true)
+            }
+        }
+    }
+
+    private func pickSaveZip() {
+        pickerPurpose = .saveImport
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.zip, .archive], asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
+
+    /// The picked zip is checked into the staging folder first; only a
+    /// whole, valid set reaches the confirmation (Android readImport).
+    private func stageImport(_ src: URL) {
+        guard !transferring else { return }
+        beginTransfer()
+        let stage = SaveTransfer.importStage(documents: documents)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var count = 0
+            var failure: String?
+            do {
+                count = try SaveTransfer.stage(zip: src, stage: stage)
+            } catch let e as SaveTransfer.Problem {
+                failure = e.message
+            } catch {
+                failure = "실패했습니다. 저장 공간과 파일을 확인해 주세요"
+            }
+            if failure != nil { SaveTransfer.delete(stage) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let failure {
+                    self.saveNote(failure)
+                    return
+                }
+                self.confirmReplace(title: "세이브 \(count)개를 가져올까요?",
+                                    what: "지금 있는 게임 세이브 전체가 가져온 것으로 바뀝니다",
+                                    go: "가져오기", next: stage, undo: false)
+            }
+        }
+    }
+
+    /// Default choice is cancel (Android ReplacePage sel = cancel row):
+    /// cancel is the cancel-style action and comes first.
+    private func confirmReplace(title: String, what: String, go: String,
+                                next: URL, undo: Bool) {
+        if !transferring { beginTransfer() }
+        let alert = UIAlertController(
+            title: title,
+            message: what + "\n게임의 저장·불러오기 창이 열려 있으면 먼저 닫아 주세요.\n(바뀌기 전 세이브는 이 메뉴에서 되돌릴 수 있습니다)",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "취소", style: .cancel) { [weak self] _ in
+            if !undo { SaveTransfer.delete(next) }   // the staged import
+            self?.transferring = false
+            self?.updatePause()
+        })
+        alert.addAction(UIAlertAction(title: go, style: .destructive) { [weak self] _ in
+            self?.replaceSaves(next: next, undo: undo)
+        })
+        anchorPopover(alert)
+        DispatchQueue.main.async { [weak self] in self?.present(alert, animated: true) }
+    }
+
+    private func replaceSaves(next: URL, undo: Bool) {
+        let cur = SaveTransfer.gameSaves(documents: documents)
+        let old = SaveTransfer.importBackup(documents: documents)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var failure: String?
+            do {
+                try SaveTransfer.swap(cur: cur, next: next, old: old)
+            } catch let e as SaveTransfer.Problem {
+                failure = e.message
+            } catch {
+                failure = "실패했습니다. 저장 공간과 파일을 확인해 주세요"
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.saveNote(failure ?? (undo
+                    ? "가져오기 전 세이브로 되돌렸습니다"
+                    : "가져왔습니다. 게임의 '불러오기'에서 고르세요"))
+            }
+        }
+    }
+
     // MARK: - Menu / slots / settings screens
 
     @objc private func openMenu() {
@@ -545,8 +870,14 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func presentMenu() {
-        guard presentedViewController == nil, !vpad.isEditing else { return }
+        guard presentedViewController == nil, !vpad.isEditing, !transferring, !fullMapOpen else { return }
         let sheet = UIAlertController(title: "메뉴", message: nil, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "퀘스트 일지", style: .default) { [weak self] _ in
+            self?.openJournal()
+        })
+        sheet.addAction(UIAlertAction(title: "전체 지도", style: .default) { [weak self] _ in
+            self?.openFullMap()
+        })
         sheet.addAction(UIAlertAction(title: "빠른 저장 (슬롯 \(prefs.slot))", style: .default) { [weak self] _ in
             self?.saveState(slot: self?.prefs.slot ?? 1)
         })
@@ -556,17 +887,17 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         sheet.addAction(UIAlertAction(title: "저장 슬롯", style: .default) { [weak self] _ in
             self?.openSlots()
         })
+        sheet.addAction(UIAlertAction(title: "게임 세이브 내보내기·가져오기", style: .default) { [weak self] _ in
+            self?.openSaveTransfer()
+        })
         sheet.addAction(UIAlertAction(title: userPaused ? "계속하기" : "일시정지", style: .default) { [weak self] _ in
             guard let self else { return }
             self.userPaused.toggle()
-            if self.started { emu_set_pause(self.userPaused ? 1 : 0) }
+            self.updatePause()
             self.showOSD(self.userPaused ? "일시정지" : "계속하기")
         })
         sheet.addAction(UIAlertAction(title: prefs.minimap ? "미니맵 끄기" : "미니맵 켜기", style: .default) { [weak self] _ in
-            guard let self else { return }
-            self.prefs.minimap.toggle()
-            self.applySettings()
-            self.showOSD(self.prefs.minimap ? "미니맵: 켜짐" : "미니맵: 꺼짐")
+            self?.setMinimap(!(self?.prefs.minimap ?? true))
         })
         sheet.addAction(UIAlertAction(title: "설정", style: .default) { [weak self] _ in
             self?.openSettings()
@@ -640,7 +971,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         vpad.startEdit { [weak self] in
             guard let self else { return }
             self.updateVpad()
-            if self.started && !self.userPaused { emu_set_pause(0) }
+            self.updatePause()
             self.showOSD("가상 패드 배치를 저장했습니다")
         }
         updateVpad()
@@ -677,6 +1008,18 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     private func gamepadAction(_ action: Int, down: Bool) {
         if showingFirstRun { return }
+        // Saves are being moved: the game stays stopped (Android
+        // dispatchKeyEvent transferring gate).
+        if transferring { return }
+        // Full map: the map button cycles on to off, any other button
+        // just closes it; nothing reaches the game (Android).
+        if fullMapOpen {
+            if down {
+                if action == PadAction.minimap { nextMap() } else { closeFullMap() }
+            }
+            return
+        }
+        if journalOpen { return }
         if action >= 100 {
             if started { emu_pad_button(Int32(action - 100), down ? 1 : 0) }
             return
@@ -705,10 +1048,9 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         case PadAction.menu:
             if presentedViewController == nil && !vpad.isEditing { openMenu() }
         case PadAction.mouse: toggleMouse()
-        case PadAction.minimap:
-            prefs.minimap.toggle()
-            applySettings()
-            showOSD(prefs.minimap ? "미니맵: 켜짐" : "미니맵: 꺼짐")
+        case PadAction.minimap: nextMap()
+        case PadAction.fullmap: openFullMap()
+        case PadAction.journal: openJournal()
         default: break
         }
     }
@@ -734,8 +1076,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func restartGame(saveFirst: Bool) {
-        guard started, !restarting else { return }
+        guard started, !restarting, !transferring else { return }
         restarting = true
+        fullMapOpen = false
+        journalOpen = false
+        minimap.setFull(false)
         minimap.coreRunning = false
         statusLabel.text = "재시작 중…"
         emu_pad_release()
@@ -865,7 +1210,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     @objc private func willResignActive() {
         guard started, emu_exited() == 0 else { return }
-        if prefs.autoResume { saveAuto() }
+        if prefs.autoResume && !transferring { saveAuto() }
         emu_set_pause(1)
         emu_pad_release()
         vpad.releaseAll()
@@ -874,8 +1219,8 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     @objc private func didBecomeActive() {
-        guard started, !userPaused, !vpad.isEditing else { return }
-        emu_set_pause(0)
+        guard started else { return }
+        updatePause()
     }
 
     // MARK: - Touch mouse
@@ -898,7 +1243,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     // Touches the pad does not claim fall through to here as the mouse.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard started, !vpad.isEditing else { return }
+        guard started, !vpad.isEditing, !transferring, !journalOpen, !fullMapOpen else { return }
         for touch in touches {
             let p = touch.location(in: view)
             if let bar = topBar, !bar.isHidden, bar.frame.contains(p) { continue }
@@ -927,6 +1272,10 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Full map: a screen tap closes it, back to the previous map
+        // display (Android onTouchEvent ACTION_UP). Taps on pad buttons
+        // never reach here; those close it through gamepadAction.
+        if fullMapOpen { closeFullMap(); return }
         guard let t = primaryTouch, touches.contains(t) else { return }
         primaryTouch = nil
         if touchRight {
@@ -982,6 +1331,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func pickGameFolder() {
+        pickerPurpose = .gameFolder
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
         picker.delegate = self
         picker.allowsMultipleSelection = false
@@ -989,6 +1339,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func pickGameZip() {
+        pickerPurpose = .gameZip
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip], asCopy: true)
         picker.delegate = self
         picker.allowsMultipleSelection = false
@@ -1012,6 +1363,10 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let src = urls.first else { return }
+        if pickerPurpose == .saveImport {
+            stageImport(src)
+            return
+        }
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue {
             adoptGameFolder(src)
@@ -1097,6 +1452,16 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     @objc private func startGame() {
         stage("start tapped")
+        guard !saveRecoveryFailed else { stage("start blocked: save recovery failed"); return }
+        do {
+            try SaveTransfer.recover(cur: SaveTransfer.gameSaves(documents: documents),
+                                     old: SaveTransfer.importBackup(documents: documents))
+        } catch {
+            saveRecoveryFailed = true
+            stage("save recovery failed: \(error)")
+            showOSD("세이브 복구에 실패했습니다. 앱을 다시 열어 주세요")
+            return
+        }
         guard let path = resolvedGamePath, !started else { stage("start ignored (no path or already started)"); return }
         stage("start: \(path)")
         started = true

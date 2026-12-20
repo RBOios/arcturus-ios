@@ -119,6 +119,14 @@ final class GamepadSettingsViewController: UIViewController {
         sheet.addAction(UIAlertAction(title: "버튼 지정", style: .default) { [weak self] _ in
             self?.beginCapture(action: action)
         })
+        // The virtual pad's own buttons (SELECT/START/S1-S4 and the
+        // shoulder pills) cannot be pressed here, so they are picked
+        // from a list; without this the spare buttons could never take
+        // a new function (전체 지도, 퀘스트 일지, ...) on a touch-only
+        // device. L2/R2 share their ids with a physical pad's triggers.
+        sheet.addAction(UIAlertAction(title: "가상 패드 버튼에 지정", style: .default) { [weak self] _ in
+            self?.pickVirtualButton(action: action, name: name, source: gesture.view)
+        })
         sheet.addAction(UIAlertAction(title: "지우기", style: .destructive) { [weak self] _ in
             guard let self else { return }
             var map = self.prefs.gamepadMap
@@ -130,6 +138,28 @@ final class GamepadSettingsViewController: UIViewController {
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         sheet.popoverPresentationController?.sourceView = gesture.view
         sheet.popoverPresentationController?.sourceRect = gesture.view?.bounds ?? .zero
+        present(sheet, animated: true)
+    }
+
+    private func pickVirtualButton(action: Int, name: String, source: UIView?) {
+        let sheet = UIAlertController(title: name, message: "가상 패드 버튼을 고르세요",
+                                      preferredStyle: .actionSheet)
+        let map = prefs.gamepadMap
+        for id in ["l2", "r2", "select", "start", "s1", "s2", "s3", "s4"] {
+            let current = PadAction.all.first { $0.0 == map[id] }?.1
+            let title = GamepadManager.buttonName(id) + (current.map { " (지금: \($0))" } ?? "")
+            sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                guard let self else { return }
+                var m = self.prefs.gamepadMap
+                m[id] = action
+                self.prefs.gamepadMap = m
+                self.onChange?()
+                self.rebuild()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = source
+        sheet.popoverPresentationController?.sourceRect = source?.bounds ?? .zero
         present(sheet, animated: true)
     }
 

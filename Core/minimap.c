@@ -11,12 +11,14 @@
                4 bit length - 2)
      .gat      "GRAT" 1.2, i32 w, h, then w*h cells of 20 bytes (4 heights, u32 type: 0 walk, 3 water, else wall);
                row 0 is the south edge, a cell is 5 world units, world (0, 0) is the middle of the grid
-     .rsw      trigger areas keep their name (80 bytes, CP949) and 184 bytes after it the centre x, y, z (floats)
+     .rsw      things are { u32 kind, name (CP949) ... }: a trigger or person (kind 2) has its centre x, y, z (floats) 184
+               bytes after the start of the name, a placed model (kind 1: chests, switches) 212 bytes after it
      .scr      text, CP949: "addcompasspoint <name> <x> <z>" and "<trigger>::Enter" blocks */
 #include "emu.h"
 #include "vfs.h"
 #include <pthread.h>
 #include <stdlib.h>
+#include <math.h>
 
 #define FRAME_PTR 0x6A4758u
 #define VT_FIELD 0x629D70u
@@ -87,23 +89,31 @@ int mm_pak_list(const char *suffix, char names[][64], int max) {
 }
 /* a trigger or object of a world file by name: its centre */
 int mm_rsw_pos(const u8 *rw, u32 rn, const char *name, int len, float *x, float *z) {
-    for (u32 i = 1; i + len + 1 + 196 <= rn; i++)
+    int other = 0;                /* a match that is neither: used only when there is no better one */
+    for (u32 i = 4; i + len + 1 + 224 <= rn; i++)
         if (rw[i - 1] == 0 && !memcmp(rw + i, name, len) && rw[i + len] == 0) {
-            memcpy(x, rw + i + 184, 4); memcpy(z, rw + i + 192, 4);
-            if (*x == *x && *z == *z && *x > -5000 && *x < 5000 && *z > -5000 && *z < 5000) return 1;
+            u32 kind; memcpy(&kind, rw + i - 4, 4); u32 at = i + (kind == 1 ? 212 : 184); float a, b;
+            memcpy(&a, rw + at, 4); memcpy(&b, rw + at + 8, 4);
+            if (!(a == a && b == b && a > -5000 && a < 5000 && b > -5000 && b < 5000)) continue;
+            if (kind == 1 || kind == 2) { *x = a; *z = b; return 1; }
+            if (!other) { *x = a; *z = b; other = 1; }
         }
-    return 0;
+    return other;
 }
 u32 quest_read_vars(void);
+int quest_journal(const char *cur, char *out, int cap);
+int quest_flag(const char *name);
+int quest_goal_kind(void); int quest_side(float *x, float *z);
 int quest_find(const char *cur, const u8 *rw, u32 rn, float px, float pz, float *qx, float *qz, char *name, int nn);
 static u8 *cur_rw; static u32 cur_rn; static u32 vars_hash; static int quest_for = -1;
 
 /* ---- current map ---- */
-typedef struct { int kind; float x, z; char name[48]; } Mark;     /* kind 1 = a named place (compass point), 3 = a door or passage */
+typedef struct { int kind; float x, z; char name[48]; } Mark;     /* kind 1 = a named place (compass point), 2 the quest's mark (name M main story, T to do first, S other), 3 = a door or
+                                                                     passage, 4 stairs, 5 save point, 6 inn, 7 storage, 8 chest (name: the variable set when it is opened) */
 static char cur_map[64];
 static int gw_, gh_, serial; static u8 *cell; static float *hgt;   /* cell: 0 walk, 1 wall, 2 water */
 static u8 *seen;                                                    /* flood fill from the party: the part one can walk to */
-static Mark marks[96]; static int nmarks;
+static Mark marks[256]; static int nmarks;
 
 static int read_str(u32 a, char *out, int n) {
     if (!gok(a, 16)) return 0;
@@ -140,6 +150,47 @@ static void add_mark(int kind, float x, float z, const char *name, int len) {
     if (len >= (int)sizeof m->name) len = sizeof m->name - 1; memcpy(m->name, name, len); m->name[len] = 0;
 }
 static int starts(const char *s, const char *w) { size_t n = strlen(w); return !strncasecmp(s, w, n) && (s[n] == ' ' || s[n] == '\t'); }
+
+/* stairs: placed models (kind 1) called 계단, or whose model file is a step */
+static void add_stairs(const u8 *rw, u32 rn) {
+    for (u32 i = 166; i + 252 <= rn; i++) {
+        if (rw[i] != 1 || rw[i + 1] || rw[i + 2] || rw[i + 3] || rw[i + 4] < 0x20) continue;
+        char nm[41], f[81]; memcpy(nm, rw + i + 4, 40); nm[40] = 0; memcpy(f, rw + i + 56, 80); f[80] = 0;
+        int l = (int)strlen(f); if (l < 5 || l > 79 || strcasecmp(f + l - 4, ".rsm")) continue;
+        if (strstr(nm, "\xb0\xe8\xb4\xdc") || strcasestr(f, "step")) { float p[3]; memcpy(p, rw + i + 216, 12); if (p[0] > -5000 && p[0] < 5000 && p[2] > -5000 && p[2] < 5000) add_mark(4, p[0], p[2], "", 0); }
+        i += 250;
+    }
+}
+/* save points, inns, storage and chests: told by what the section of a person, a place or a thing does */
+static void add_services(const char *s, const u8 *rw, u32 rn) {
+    char sec[48] = "", tested[8][48], set[48] = ""; int nt = 0, act = 0, save = 0, inn = 0, box = 0, get = 0;
+    for (const char *l = s; ; ) {
+        char line[256] = ""; const char *e = l ? strchr(l, '\n') : NULL;
+        if (l) { while (*l == ' ' || *l == '\t') l++; int n = e && e >= l ? (int)(e - l) : e ? 0 : (int)strlen(l); if (n > 255) n = 255; memcpy(line, l, n); line[n] = 0; for (char *c = line; *c; c++) if (*c == '\r') *c = 0; }
+        char *cc = line[0] == '/' ? NULL : strstr(line, "::");
+        if (!l || cc) {
+            int k = inn ? 6 : save ? 5 : box ? 7 : act && get && set[0] ? 8 : 0; float x, z;
+            if (sec[0] && k && mm_rsw_pos(rw, rn, sec, (int)strlen(sec), &x, &z)) add_mark(k, x, z, k == 8 ? set : "", k == 8 ? (int)strlen(set) : 0);
+            if (!l) break;
+            *cc = 0; snprintf(sec, sizeof sec, "%s", line); act = !strncasecmp(cc + 2, "Action", 6); set[0] = 0; nt = save = inn = box = get = 0;
+        } else if (line[0] && line[0] != '/') {
+            if (!strncasecmp(line, "callsave", 8)) save = 1;
+            else if (!strncasecmp(line, "callitembox", 11)) box = 1;
+            else if (!strncasecmp(line, "choose", 6)) { if (strstr(line, "\xbc\xf7\xb9\xda")) inn = 1; }          /* 숙박 */
+            else if (!strncasecmp(line, "getitem", 7) || ((!strncasecmp(line, "set", 3) || !strncasecmp(line, "inc", 3)) && strstr(line, "#"))) get = 1;
+            else if (!strncasecmp(line, "if", 2) || !strncasecmp(line, "elseif", 6)) {                        /* the names tested for 0 */
+                for (char *q = line; (q = strchr(q, '=')) && nt < 8; q++) {
+                    char *r = q + 1; while (*r == ' ') r++; if (*r != '0' || (r[1] >= '0' && r[1] <= '9')) continue;
+                    char *z = q; while (z > line && (z[-1] == ' ' || z[-1] == '\t')) z--; char *a = z; while (a > line && !strchr(" \t()&|=<>!", a[-1])) a--;
+                    int n = (int)(z - a); if (n > 0 && n < 48) { memcpy(tested[nt], a, n); tested[nt++][n] = 0; }
+                }
+            } else if (starts(line, "set") && !set[0]) {
+                char nm[48]; int v; if (sscanf(line + 3, "%47s %d", nm, &v) == 2 && v == 1) for (int i = 0; i < nt; i++) if (!strcmp(nm, tested[i])) { snprintf(set, sizeof set, "%s", nm); break; }
+            }
+        }
+        l = e ? e + 1 : NULL;
+    }
+}
 
 static void load_map(const char *name) {
     snprintf(cur_map, sizeof cur_map, "%s", name); serial++;
@@ -189,16 +240,12 @@ static void load_map(const char *name) {
             char *cc = t ? strstr(t, "::") : NULL;
             if (!l || cc) {
                 if (sec && leaves && rw) {
-                    for (u32 i = 0; i + secl + 1 + 196 <= rn; i++)
-                        if (!memcmp(rw + i, sec, secl) && rw[i + secl] == 0 && (i == 0 || rw[i - 1] == 0)) {
-                            float x, z; memcpy(&x, rw + i + 184, 4); memcpy(&z, rw + i + 192, 4);
-                            if (x == x && z == z && x > -5000 && x < 5000 && z > -5000 && z < 5000 && !near_mark(x, z)) {
-                                int k = secl;    /* "<place>로" / "<place>으로": keep the place */
-                                if (k > 4 && !memcmp(sec + k - 4, "\xc0\xb8\xb7\xce", 4)) k -= 4; else if (k > 2 && !memcmp(sec + k - 2, "\xb7\xce", 2)) k -= 2;
-                                add_mark(3, x, z, sec, k);     /* a door or passage: marked, not named */
-                            }
-                            break;
-                        }
+                    float x, z;
+                    if (mm_rsw_pos(rw, rn, sec, secl, &x, &z) && !near_mark(x, z)) {
+                        int k = secl;    /* "<place>로" / "<place>으로": keep the place */
+                        if (k > 4 && !memcmp(sec + k - 4, "\xc0\xb8\xb7\xce", 4)) k -= 4; else if (k > 2 && !memcmp(sec + k - 2, "\xb7\xce", 2)) k -= 2;
+                        add_mark(3, x, z, sec, k);     /* a door or passage: marked, not named */
+                    }
                 }
                 sec = NULL; leaves = 0;
                 if (cc && !strncasecmp(cc, "::Enter", 7)) { sec = t; secl = (int)(cc - t); }
@@ -207,6 +254,7 @@ static void load_map(const char *name) {
             if (e) *e = '\n'; l = e ? e + 1 : NULL;
         }
     }
+    if (rw) { add_stairs(rw, rn); if (s) add_services((const char *)s, rw, rn); }
     free(s); cur_rw = rw; cur_rn = rn; quest_for = -1;
     emu_log("minimap: %s %dx%d, %d places", b, gw_, gh_, nmarks);
 }
@@ -226,7 +274,14 @@ static void flood(int c0, int r0) {
         int nb[4] = { c > 0 ? i - 1 : -1, c < w - 1 ? i + 1 : -1, r > 0 ? i - w : -1, r < h - 1 ? i + w : -1 };
         for (int k = 0; k < 4; k++) if (nb[k] >= 0 && !seen[nb[k]] && cell[nb[k]] != 1 && !(novoid && hgt[nb[k]] == 0)) { seen[nb[k]] = 1; q[qt++] = nb[k]; }
     }
-    free(q); serial++;
+    free(q); serial++; quest_for = -1;
+}
+
+/* near the part of the map the party can walk to */
+int mm_reached(float x, float z) {
+    int c = (int)((x + gw_ * 2.5f) / 5), r = (int)((z + gh_ * 2.5f) / 5); if (!seen) return 0;
+    for (int dr = -3; dr <= 3; dr++) for (int dc = -3; dc <= 3; dc++) { int cc = c + dc, rr = r + dr; if (cc >= 0 && rr >= 0 && cc < gw_ && rr < gh_ && seen[rr * gw_ + cc]) return 1; }
+    return 0;
 }
 
 /* ---- frontend API ---- */
@@ -247,8 +302,9 @@ int emu_minimap_state(float *out) {
         int k = 0; for (int i = 0; i < nmarks; i++) if (marks[i].kind != 2) marks[k++] = marks[i]; nmarks = k;
         float qx, qz; char qn[48]; int r = quest_find(cur_map, cur_rw, cur_rn, x, z, &qx, &qz, qn, sizeof qn);
         if (r < 0) quest_for = -1;                    /* the scripts are still being read */
-        else if (r) { add_mark(2, qx, qz, qn, (int)strlen(qn)); emu_log("quest: %s %s (%d, %d)", cur_map, qn, (int)qx, (int)qz); }
+        else if (r) { add_mark(2, qx, qz, quest_goal_kind() == 1 ? "M" : quest_goal_kind() == 2 ? "T" : "S", 1); emu_log("quest: %s %s (%d, %d)", cur_map, qn, (int)qx, (int)qz); }
         else emu_log("quest: %s none", cur_map);
+        if (r >= 0 && quest_side(&qx, &qz)) add_mark(2, qx, qz, "S", 1);
         if (r >= 0) serial++;
     }
     out[0] = (float)serial; out[1] = x; out[2] = z; out[3] = yaw;
@@ -256,6 +312,29 @@ int emu_minimap_state(float *out) {
     pthread_mutex_unlock(&mmx);
     return ok;
 }
+/* The floors: the heights much of the ground lies at (those within 5 units are one), lowest first; the five largest at most */
+static int find_floors(float *out) {
+    enum { LIM = 1024 }; static int cnt[2 * LIM + 1]; memset(cnt, 0, sizeof cnt); int total = 0, n = 0;
+    for (int i = 0; i < gw_ * gh_; i++) if (seen[i] && cell[i] == 0 && hgt[i] > -LIM && hgt[i] < LIM) { cnt[(int)lrintf(hgt[i]) + LIM]++; total++; }
+    int least = total / 50 > 8 ? total / 50 : 8;
+    while (n < 5) {
+        int best = -1; for (int k = 0; k <= 2 * LIM; k++) if (cnt[k] >= least && (best < 0 || cnt[k] > cnt[best])) best = k;
+        if (best < 0) break;
+        out[n++] = (float)(best - LIM); for (int k = best - 5; k <= best + 5; k++) if (k >= 0 && k <= 2 * LIM) cnt[k] = 0;
+    }
+    for (int i = 1; i < n; i++) for (int j = i; j > 0 && out[j] > out[j - 1]; j--) { float t = out[j]; out[j] = out[j - 1]; out[j - 1] = t; }      /* heights grow downwards */
+    return n;
+}
+static u32 mix(u32 a, u32 b, float t) { u32 r = 0; for (int s = 0; s < 24; s += 8) { float x = (float)(a >> s & 255), y = (float)(b >> s & 255); r |= (u32)(x + (y - x) * t + 0.5f) << s; } return r; }
+#define CHARCOAL 0x141B24u
+static u32 floor_colour(float h, const float *f, int n) {
+    static const u32 PAL[5] = { 0x225D8E, 0x6CD4F0, 0x62CE9E, 0xE2AE3C, 0xEE6543 };       /* lowest to highest */
+    if (!n) return PAL[0];
+    if (h >= f[0]) { float t = (h - f[0]) / 12 * 0.3f; return mix(PAL[0], CHARCOAL, t > 0.3f ? 0.3f : t); }
+    for (int i = 1; i < n; i++) if (h >= f[i]) return mix(PAL[i], PAL[i - 1], (h - f[i]) / (f[i - 1] - f[i]));
+    return PAL[n - 1];
+}
+static int floor_of(float h, const float *f, int n) { int b = 0; for (int i = 1; i < n; i++) if (fabsf(h - f[i]) < fabsf(h - f[b])) b = i; return b; }
 /* the map picture, top row = north: ARGB, w*h; returns w | h << 16, 0 if none. Call with pix NULL for the size */
 int emu_minimap_image(unsigned *pix, int cap) {
     pthread_mutex_lock(&mmx);
@@ -263,20 +342,25 @@ int emu_minimap_image(unsigned *pix, int cap) {
     if (w && h) {
         r = w | h << 16;
         if (pix && cap >= w * h) {
-            float lo = 1e30f, hi = -1e30f;
-            for (int i = 0; i < w * h; i++) if (seen[i]) { if (hgt[i] < lo) lo = hgt[i]; if (hgt[i] > hi) hi = hgt[i]; }
-            float span = hi > lo ? hi - lo : 1;
+            float f[5]; int nf = find_floors(f);
             for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
                 int i = (h - 1 - y) * w + x; u32 c = 0;
                 if (seen[i]) {
-                    /* the game's heights grow downwards: higher ground is lighter */
-                    float t = 1 - (hgt[i] - lo) / span; int k = (int)(t * 60);
-                    c = cell[i] == 2 ? 0xE0386EA8u : 0xE0000000u | (u32)(150 + k) << 16 | (u32)(132 + k) << 8 | (u32)(96 + k * 2 / 3);
+                    int yy = h - 1 - y, e = x < w - 1 && seen[i + 1] ? i + 1 : i, o = x > 0 && seen[i - 1] ? i - 1 : i, u = yy < h - 1 && seen[i + w] ? i + w : i, d = yy > 0 && seen[i - w] ? i - w : i;
+                    if (cell[i] == 2) c = 0xE0386EA8u;
+                    else {
+                        c = floor_colour(hgt[i], f, nf);
+                        /* light from the north west: slopes towards it a little lighter, away from it darker; flat ground as it is */
+                        float s = ((hgt[o] - hgt[e]) - (hgt[d] - hgt[u])) / 10 * 0.1f; if (s > 0.08f) s = 0.08f; if (s < -0.08f) s = -0.08f;
+                        c = s < 0 ? mix(c, 0, -s) : mix(c, 0xFFFFFF, s);
+                        int me = floor_of(hgt[i], f, nf); if (nf > 1 && (floor_of(hgt[e], f, nf) != me || floor_of(hgt[d], f, nf) != me)) c = mix(c, CHARCOAL, 0.32f);
+                        c |= 0xE0000000u;
+                    }
                 } else if (cell[i] == 1) {
                     /* a wall next to the walkable part: the outline */
                     int edge = 0;
                     for (int dy = -1; dy <= 1 && !edge; dy++) for (int dx = -1; dx <= 1; dx++) { int xx = x + dx, yy = (h - 1 - y) + dy; if (xx >= 0 && yy >= 0 && xx < w && yy < h && seen[yy * w + xx]) { edge = 1; break; } }
-                    if (edge) c = 0xF0241A10u;
+                    if (edge) c = 0xF0000000u | CHARCOAL;
                 }
                 pix[y * w + x] = c;
             }
@@ -291,8 +375,20 @@ int emu_minimap_marks(char *out, int cap) {
     int n = 0;
     for (int i = 0; i < nmarks && n < cap - 80; i++) {
         Mark *m = &marks[i];
-        n += snprintf(out + n, cap - n, "%d %d %d %s\n", m->kind, (int)m->x, (int)m->z, m->name);
+        if (m->kind >= 4) {              /* only in the part one can walk to (an inside map holds many houses), and chests still shut */
+            if (!mm_reached(m->x, m->z) || (m->kind == 8 && quest_flag(m->name))) continue;
+        }
+        n += snprintf(out + n, cap - n, "%d %d %d %s\n", m->kind, (int)m->x, (int)m->z, m->kind >= 4 ? "" : m->name);
     }
+    pthread_mutex_unlock(&mmx);
+    return n;
+}
+/* the journal (quest.c): the map and the goal as of now */
+int emu_quest_journal(char *out, int cap) {
+    float s[4]; if (!emu_minimap_state(s)) return 0;
+    pthread_mutex_lock(&mmx);
+    /* emu_minimap_state just updated both the variables and the selected route. */
+    int n = quest_for < 0 ? snprintf(out, cap, "W\n") : quest_journal(cur_map, out, cap);
     pthread_mutex_unlock(&mmx);
     return n;
 }

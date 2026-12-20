@@ -39,6 +39,10 @@ final class GLView: UIView {
     /// area). It sits upper-centre with the pad wrapping around it, as in
     /// the Android reference video.
     var pictureTop: CGFloat = 0 { didSet { setNeedsDisplay() } }
+    /// Wide screens: stick the picture to the top instead of centring it
+    /// (Android place 1, "위쪽에 붙이기"). Upright screens already sit at
+    /// the top; stretch fills the screen either way.
+    var placeTop = false { didSet { setNeedsDisplay() } }
 
     /// Where the picture sits inside this view, in points (top-left origin).
     /// Touch input maps through this rect into game coordinates.
@@ -61,18 +65,23 @@ final class GLView: UIView {
             let y = max(min(pictureTop, vh / 4), (vh - dh) / 2 - vh * 0.11)
             return CGRect(x: (vw - dw) / 2, y: y, width: dw, height: dh)
         }
+        // Android pictureRect: place > 0 puts the top at the cut-out
+        // depth, clamped so the picture still fits.
+        func topY(_ dh: CGFloat) -> CGFloat {
+            placeTop ? max(0, min(pictureTop, vh - dh)) : (vh - dh) / 2
+        }
         switch aspectMode {
         case 1:
             let k = max(1, min(Int(vw / gameSize.width), Int(vh / gameSize.height)))
             let dw = gameSize.width * CGFloat(k), dh = gameSize.height * CGFloat(k)
-            return CGRect(x: (vw - dw) / 2, y: (vh - dh) / 2, width: dw, height: dh)
+            return CGRect(x: (vw - dw) / 2, y: topY(dh), width: dw, height: dh)
         case 2:
             return bounds
         default:
             let aspect = gameSize.width / gameSize.height
             var dw = vw, dh = vw / aspect
             if dh > vh { dh = vh; dw = vh * aspect }
-            return CGRect(x: (vw - dw) / 2, y: (vh - dh) / 2, width: dw, height: dh)
+            return CGRect(x: (vw - dw) / 2, y: topY(dh), width: dw, height: dh)
         }
     }
 

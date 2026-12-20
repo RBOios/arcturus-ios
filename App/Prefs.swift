@@ -25,6 +25,18 @@ final class Prefs {
     var minimap: Bool { get { bool("minimap", true) } set { ud.set(newValue, forKey: "minimap") } }
     /// 0 north up, 1 turns with the camera.
     var minimapRotate: Int { get { int("minimapRotate", 1) } set { ud.set(newValue, forKey: "minimapRotate") } }
+    /// Minimap reach: 0 near, 1 normal, 2 far (Android minimapZoom).
+    var minimapZoom: Int {
+        get { min(2, max(0, int("minimapZoom", 1))) }
+        set { ud.set(newValue, forKey: "minimapZoom") }
+    }
+    /// Where the picture goes on a wide screen: 0 the middle, 1 the top
+    /// (Android place; its 2, the folding-phone pad-around-picture mode,
+    /// has no iOS counterpart and reads as 1).
+    var place: Int {
+        get { min(1, max(0, int("place", 0))) }
+        set { ud.set(newValue, forKey: "place") }
+    }
     /// NPC talking reach: 0 as made, 1 wide, 2 very wide.
     var talkRange: Int { get { int("talkRange", 1) } set { ud.set(newValue, forKey: "talkRange") } }
     /// Pointer speed for stick mouse: 0 slow, 1 normal, 2 fast.
