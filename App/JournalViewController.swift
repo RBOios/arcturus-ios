@@ -106,7 +106,7 @@ final class JournalViewController: UIViewController {
     /// JournalPage.read/build). `text` is nil off the field.
     static func page(from text: String?) -> Page {
         guard let text else {
-            return Page(rows: [Row(title: "걸어다닐 때 볼 수 있습니다 (대화·장면·창이 열린 중에는 안 됩니다)",
+            return Page(rows: [Row(title: "필드에서 자유롭게 이동할 때 열 수 있습니다.",
                                    value: nil)], waiting: false)
         }
         var chapter = 0

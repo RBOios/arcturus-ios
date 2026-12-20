@@ -58,13 +58,26 @@ final class GamepadSettingsViewController: UIViewController {
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 2
         if capturing != nil {
-            statusLabel.text = "버튼을 누르세요..."
+            statusLabel.text = "버튼 지정 중 · 버튼을 누르거나 아래에서 취소하세요"
         } else if manager.isConnected {
             statusLabel.text = "연결됨: \(manager.controllerName ?? "게임패드")"
         } else {
             statusLabel.text = "연결된 게임패드가 없어. 블루투스로 연결하면 여기에 표시돼."
         }
         stack.addArrangedSubview(statusLabel)
+        if capturing != nil {
+            // Button assignment can be cancelled without pressing anything
+            // (Android 1.3.2: touch or back cancels the capture).
+            let cancel = UIButton(type: .system)
+            cancel.setTitle("버튼 지정 취소", for: .normal)
+            cancel.contentHorizontalAlignment = .left
+            cancel.addAction(UIAction { [weak self] _ in
+                self?.capturing = nil
+                self?.manager.onCapture = nil
+                self?.rebuild()
+            }, for: .touchUpInside)
+            stack.addArrangedSubview(cancel)
+        }
 
         let map = prefs.gamepadMap
         for (action, name) in PadAction.all {

@@ -98,7 +98,7 @@ final class Prefs {
             // cleared assignment. START was missing from the defaults
             // until build #28, which left the virtual START dead and the
             // app menu unreachable, so this also repairs those maps.)
-            for id in ["select", "start", "s1", "s2", "s3", "s4"] where d[id] == nil {
+            for id in ["select", "start", "s1", "s2", "s3", "s4", "enter", "keypadEnter"] where d[id] == nil {
                 d[id] = GamepadManager.defaultMap[id]
             }
             return d

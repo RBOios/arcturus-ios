@@ -74,6 +74,20 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     private let stateQueue = DispatchQueue(label: "arct.state")
     private var osdFade: DispatchWorkItem?
+    private var osdWidth: NSLayoutConstraint?
+    /// "게임 데이터를 읽는 중…" over the black screen until the first
+    /// frame (Android 1.3.4 startup hint).
+    private let startupHint = UILabel()
+    private var startupHintWork: DispatchWorkItem?
+    /// Quitting: input is ignored while the final save runs; a failed
+    /// save aborts the quit instead (Android 1.3.2).
+    private var quitting = false
+    /// One auto-save at a time (focus loss and backgrounding arrive
+    /// together, Android queueAutoSave).
+    private var savingAuto = false
+    /// Latest save/load request; a slow earlier one must not report over
+    /// a newer one (Android 1.3.4).
+    private var stateGeneration = 0
 
     private var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -208,7 +222,12 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             refreshOverlay()
             startGame()
         }
+        glView.onFirstFrame = { [weak self] in self?.hideStartupHint() }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        // Dialogue fade follows the story text at Android's 100 ms poll.
+        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            self?.pollStoryText()
+        }
 
         NotificationCenter.default.addObserver(self, selector: #selector(willResignActive),
                                                name: UIApplication.willResignActiveNotification, object: nil)
@@ -223,6 +242,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         vpad.layoutInset = view.safeAreaInsets
         vpad.layoutIfNeeded()
         glView.pictureTop = view.safeAreaInsets.top
+        vpad.setPicture(glView.pictureRect())
+        // Status messages stay clear of the shoulder row (Android
+        // statusInset): cap the OSD width between the top pills.
+        let inset = vpad.isHidden ? 0 : vpad.statusInset()
+        osdWidth?.constant = max(120, view.bounds.width - 2 * inset - 16)
         layoutMinimap()
     }
 
@@ -365,11 +389,67 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         osdLabel.isUserInteractionEnabled = false
         osdLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(osdLabel)
+        let width = osdLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 600)
+        osdWidth = width
         NSLayoutConstraint.activate([
             osdLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             osdLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 64),
+            width,
             osdLabel.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.85),
         ])
+        startupHint.text = "게임 데이터를 읽는 중…"
+        startupHint.font = .systemFont(ofSize: 16)
+        startupHint.textColor = UIColor(red: 1, green: 0xE4 / 255, blue: 0x9C / 255, alpha: 1)
+        startupHint.backgroundColor = UIColor(red: 0x10 / 255, green: 0x0E / 255,
+                                              blue: 0x09 / 255, alpha: 0xE6 / 255)
+        startupHint.textAlignment = .center
+        startupHint.isHidden = true
+        startupHint.isUserInteractionEnabled = false
+        startupHint.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(startupHint)
+        NSLayoutConstraint.activate([
+            startupHint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            startupHint.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            startupHint.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
+            startupHint.heightAnchor.constraint(equalToConstant: 48),
+        ])
+    }
+
+    /// Shown only if the first frame takes a while (first decompression
+    /// on the interpreter); hidden by GLView.onFirstFrame.
+    private func scheduleStartupHint() {
+        startupHintWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.started, !self.quitting else { return }
+            self.startupHint.isHidden = false
+        }
+        startupHintWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+    private func hideStartupHint() {
+        startupHintWork?.cancel()
+        startupHintWork = nil
+        startupHint.isHidden = true
+    }
+
+    /* Dialogue fade (Android 1.3.4): emu_story_text is a core function
+       merged separately; looked up dynamically so this file builds and
+       runs whether or not the core has it yet. */
+    private typealias StoryTextFn = @convention(c) () -> Int32
+    private var storyTextFn: StoryTextFn?
+    private var storyTextLookedUp = false
+    private func pollStoryText() {
+        if !storyTextLookedUp {
+            storyTextLookedUp = true
+            if let handle = dlopen(nil, RTLD_NOW),
+               let sym = dlsym(handle, "emu_story_text") {
+                storyTextFn = unsafeBitCast(sym, to: StoryTextFn.self)
+            }
+        }
+        let active = started && !quitting && !userPaused && !fullMapOpen
+            && !journalOpen && presentedViewController == nil
+            && (storyTextFn?() ?? 0) != 0
+        vpad.setStoryText(active)
     }
 
     private func showOSD(_ text: String) {
@@ -424,7 +504,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     /// A 결정 (불러오기) / B 종료 on the first-run screen.
     private func firstRunKey(_ id: String) {
         guard showingFirstRun, presentedViewController == nil else { return }
-        if id == "a" {
+        if id == "a" || id == "enter" || id == "keypadEnter" {
             importGame()
         } else if id == "b" {
             stage("first-run: B quit")
@@ -530,7 +610,16 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         guard pic.width > 0, pic.height > 0 else { return }
         if fullMapOpen {
             // The whole map over the picture (Android MiniMap full box).
-            minimap.frame = pic.insetBy(dx: 8, dy: 8)
+            // Upright screens grow it below the picture, down to the pad
+            // controls, at most 5:4 of the picture width (1.3.2).
+            var frame = pic.insetBy(dx: 8, dy: 8)
+            if view.bounds.height > view.bounds.width {
+                let bottom = !vpad.isHidden ? vpad.controlsTop() : view.bounds.height
+                let height = max(pic.height, min(bottom - pic.minY, pic.width * 5 / 4))
+                frame = CGRect(x: pic.minX + 8, y: pic.minY + 8,
+                               width: max(1, pic.width - 16), height: max(1, height - 16))
+            }
+            minimap.frame = frame
             return
         }
         var size = min(pic.height * 0.36, min(pic.width * 0.3, 220))
@@ -589,12 +678,21 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func releaseInput() {
-        if started { emu_pad_release() }
+        pressWork?.cancel()
+        releaseWork?.cancel()
+        if started {
+            emu_pad_release()
+            emu_mouse_button(0, 0)
+            emu_mouse_button(1, 0)
+        }
+        primaryTouch = nil
+        touchRight = false
         vpad.releaseAll()
         ffHeld = false
         updateFF()
         virtualLeft = (0, 0)
         virtualRight = (0, 0)
+        physicalStickValue = (0, 0, 0, 0)
     }
 
     private func setMinimap(_ on: Bool) {
@@ -940,6 +1038,14 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     private func openSettings() {
         let vc = SettingsViewController()
+        vc.runningGameRes = started
+            ? Prefs.gameResolutions.firstIndex { $0.0 == gameW && $0.1 == gameH }
+            : nil
+        vc.onApplyResolution = { [weak self] in
+            // Confirmed in settings: restart into the new size, dropping
+            // the auto-resume state (Android restartApp after the warning).
+            self?.dismiss(animated: true) { self?.restartGame(saveFirst: false) }
+        }
         vc.onChange = { [weak self] in self?.applySettings() }
         vc.onEditPad = { [weak self] in
             self?.dismiss(animated: true) { self?.startPadEdit() }
@@ -1007,7 +1113,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func gamepadAction(_ action: Int, down: Bool) {
-        if showingFirstRun { return }
+        if showingFirstRun || quitting || restarting { return }
         // Saves are being moved: the game stays stopped (Android
         // dispatchKeyEvent transferring gate).
         if transferring { return }
@@ -1136,13 +1242,31 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     private func quitApp(saveFirst: Bool) {
         guard started else { exit(0) }
-        emu_pad_release()
+        guard !quitting else { return }
+        quitting = true
+        releaseInput()
         let auto = autoURL
-        stateQueue.async {
+        stateQueue.async { [weak self] in
+            var ok = true
             if saveFirst && emu_exited() == 0 {
                 try? FileManager.default.createDirectory(
                     at: auto.deletingLastPathComponent(), withIntermediateDirectories: true)
-                _ = emu_state_save(auto.path)
+                ok = emu_state_save(auto.path) != 0
+            }
+            if !ok {
+                // Saving failed: do not quit over the lost progress
+                // (Android 1.3.2).
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.quitting = false
+                    let alert = UIAlertController(
+                        title: "종료하지 않았습니다",
+                        message: "저장에 실패해 종료하지 않았습니다. 빈 공간을 확인하세요.",
+                        preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "닫기", style: .default))
+                    self.present(alert, animated: true)
+                }
+                return
             }
             emu_shutdown()
             DispatchQueue.main.async { exit(0) }
@@ -1154,12 +1278,15 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private func saveState(slot: Int) {
         guard started else { showOSD("게임이 실행 중이 아니야"); return }
         let url = slotURL(slot)
+        stateGeneration += 1
+        let generation = stateGeneration
         stateQueue.async { [weak self] in
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                      withIntermediateDirectories: true)
             let ok = emu_state_save(url.path) != 0
             DispatchQueue.main.async {
-                self?.showOSD(ok ? "슬롯 \(slot)에 저장했습니다" : "저장 실패 - 잠시 후 다시 눌러 주세요")
+                guard let self, generation == self.stateGeneration else { return }
+                self.showOSD(ok ? "슬롯 \(slot)에 저장했습니다" : "저장 실패 - 잠시 후 다시 눌러 주세요")
             }
         }
     }
@@ -1171,10 +1298,13 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             showOSD("슬롯 \(slot)이(가) 비어 있습니다")
             return
         }
+        stateGeneration += 1
+        let generation = stateGeneration
         stateQueue.async { [weak self] in
             let ok = emu_state_load(url.path) != 0
             DispatchQueue.main.async {
-                self?.showOSD(ok ? "슬롯 \(slot)을(를) 불러왔습니다" : "불러오기 실패")
+                guard let self, generation == self.stateGeneration else { return }
+                self.showOSD(ok ? "슬롯 \(slot)을(를) 불러왔습니다" : "불러오기 실패")
             }
         }
     }
@@ -1191,18 +1321,32 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
            best == nil || d > best!.1 { best = (autoURL, d) }
         guard let url = best?.0 else { showOSD("불러올 저장이 없습니다"); return }
         stage("ui_request: load newest \(url.lastPathComponent)")
+        stateGeneration += 1
+        let generation = stateGeneration
         stateQueue.async { [weak self] in
             let ok = emu_state_load(url.path) != 0
-            DispatchQueue.main.async { self?.showOSD(ok ? "마지막 장소를 불러왔습니다" : "불러오기 실패") }
+            DispatchQueue.main.async {
+                guard let self, generation == self.stateGeneration else { return }
+                self.showOSD(ok ? "마지막 장소를 불러왔습니다" : "불러오기 실패")
+            }
         }
     }
 
     private func saveAuto() {
+        guard !savingAuto, !quitting else { return }
+        savingAuto = true
         let url = autoURL
-        stateQueue.async {
+        stateQueue.async { [weak self] in
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                      withIntermediateDirectories: true)
-            _ = emu_state_save(url.path)
+            let ok = emu_state_save(url.path) != 0
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.savingAuto = false
+                if !ok && !self.quitting {
+                    self.showOSD("자동 저장 실패 · 저장 공간을 확인하세요")
+                }
+            }
         }
     }
 
@@ -1212,10 +1356,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         guard started, emu_exited() == 0 else { return }
         if prefs.autoResume && !transferring { saveAuto() }
         emu_set_pause(1)
-        emu_pad_release()
-        vpad.releaseAll()
-        ffHeld = false; updateFF()
-        virtualLeft = (0, 0); virtualRight = (0, 0); physicalStickValue = (0, 0, 0, 0)
+        releaseInput()
     }
 
     @objc private func didBecomeActive() {
@@ -1243,12 +1384,17 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     // Touches the pad does not claim fall through to here as the mouse.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard started, !vpad.isEditing, !transferring, !journalOpen, !fullMapOpen else { return }
+        guard started, !vpad.isEditing, !transferring, !journalOpen, !fullMapOpen,
+              !quitting, !restarting, presentedViewController == nil else { return }
         for touch in touches {
             let p = touch.location(in: view)
             if let bar = topBar, !bar.isHidden, bar.frame.contains(p) { continue }
             if !menuButton.isHidden && menuButton.frame.contains(p) { continue }
             if !logView.isHidden && logView.frame.contains(p) { continue }
+            // A touch starting off the picture (letterbox, pad surround)
+            // is not a mouse press (Android 1.3.2); the second finger
+            // for a right click may land anywhere.
+            if primaryTouch == nil && !glView.pictureRect().contains(p) { continue }
             if primaryTouch == nil {
                 primaryTouch = touch
                 touchRight = false
@@ -1465,6 +1611,8 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         guard let path = resolvedGamePath, !started else { stage("start ignored (no path or already started)"); return }
         stage("start: \(path)")
         started = true
+        glView.resetFrameShown()
+        scheduleStartupHint()
         startButton.isEnabled = false
         importButton.isEnabled = false
         statusLabel.text = "초기화 중…"
@@ -1484,6 +1632,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             self.stage("ios_emu_init -> \(ok)")
             DispatchQueue.main.async {
                 if ok == 0 {
+                    self.hideStartupHint()
                     self.statusLabel.text = "초기화 실패: \(String(cString: err))"
                     self.started = false
                     self.overlayCompact = false

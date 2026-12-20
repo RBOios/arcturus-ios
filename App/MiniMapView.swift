@@ -428,9 +428,17 @@ final class MiniMapView: UIView {
                           markR: CGFloat, must: Bool, in box: CGRect,
                           placed: inout [CGRect]) {
         let nameColor = UIColor(red: 1, green: 0xE9 / 255, blue: 0xA0 / 255, alpha: 1)
-        let img = GameFont.shared.nameImage(t, height: font.pointSize * 1.15, color: nameColor)
+        // A name wider than the frame shrinks to fit it instead of
+        // spilling out (Android 1.3.3 map-data error handling).
+        var height = font.pointSize * 1.15
+        let room = max(1, box.width - 6)
+        let natural = max(GameFont.shared.textWidth(t, height: height),
+                          (t as NSString).size(withAttributes: [.font: font]).width)
+        if natural > room { height *= room / natural }
+        let img = GameFont.shared.nameImage(t, height: height, color: nameColor)
         let size: CGSize
-        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: nameColor]
+        let drawFont = font.withSize(height / 1.15)
+        let attrs: [NSAttributedString.Key: Any] = [.font: drawFont, .foregroundColor: nameColor]
         if let img { size = img.size }
         else { size = (t as NSString).size(withAttributes: attrs) }
         // Names stay inside the frame.
@@ -448,13 +456,14 @@ final class MiniMapView: UIView {
         }
         if rect == nil {
             if !must { return }
-            rect = CGRect(x: lx - size.width / 2, y: bottomY - h, width: size.width, height: h)
+            let ly = max(box.minY + 3 + h, min(bottomY, box.maxY - 3))
+            rect = CGRect(x: lx - size.width / 2, y: ly - h, width: size.width, height: h)
         }
         guard let rect else { return }
         placed.append(rect)
         if let img {
             if let shadow = GameFont.shared.nameImage(
-                t, height: font.pointSize * 1.15,
+                t, height: height,
                 color: UIColor(red: 0x10 / 255, green: 0x08 / 255, blue: 0x06 / 255, alpha: 0.88)) {
                 for dx in [-1, 1] { for dy in [-1, 1] {
                     shadow.draw(at: CGPoint(x: rect.minX + CGFloat(dx), y: rect.minY + CGFloat(dy)))
@@ -464,7 +473,7 @@ final class MiniMapView: UIView {
             return
         }
         let shadow: [NSAttributedString.Key: Any] = [
-            .font: font,
+            .font: drawFont,
             .foregroundColor: UIColor(red: 0x10 / 255, green: 0x08 / 255, blue: 0x06 / 255, alpha: 0.88),
         ]
         for dx in [-1, 1] { for dy in [-1, 1] {

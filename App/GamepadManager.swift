@@ -45,6 +45,9 @@ final class GamepadManager {
         ("s1", "S1"), ("s2", "S2"), ("s3", "S3"), ("s4", "S4"),
         ("dpadUp", "십자 위"), ("dpadDown", "십자 아래"),
         ("dpadLeft", "십자 왼쪽"), ("dpadRight", "십자 오른쪽"),
+        // Hardware keyboard (Android 1.3.5): Enter confirms. The d-pad
+        // centre has no iOS counterpart to expose.
+        ("enter", "Enter"), ("keypadEnter", "숫자판 Enter"),
     ]
     static func buttonName(_ id: String) -> String {
         buttons.first { $0.0 == id }?.1 ?? id
@@ -66,6 +69,7 @@ final class GamepadManager {
         /* the on-screen pad's spare buttons */
         "s1": PadAction.qsave, "s2": PadAction.pad(15),
         "s3": PadAction.pad(16), "s4": PadAction.pad(12),
+        "enter": PadAction.pad(4), "keypadEnter": PadAction.pad(4),
     ]
 
     var onAction: ((Int, Bool) -> Void)?
@@ -91,6 +95,43 @@ final class GamepadManager {
             self, selector: #selector(disconnected(_:)),
             name: .GCControllerDidDisconnect, object: nil)
         if let first = GCController.controllers().first { attach(first) }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(keyboardConnected(_:)),
+            name: .GCKeyboardDidConnect, object: nil)
+        attachKeyboard()
+    }
+
+    /* Hardware keyboard: Enter and keypad Enter confirm, through the same
+       capture / raw / mapped path as a pad button (Android 1.3.5). */
+    private var keysDown = Set<String>()
+    @objc private func keyboardConnected(_ note: Notification) { attachKeyboard() }
+    private func attachKeyboard() {
+        guard let input = GCKeyboard.coalesced?.keyboardInput else { return }
+        input.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
+            guard let self else { return }
+            let id: String
+            switch keyCode {
+            case .returnOrEnter: id = "enter"
+            case .keypadEnter: id = "keypadEnter"
+            default: return
+            }
+            // One press, one event: repeats never re-fire (Android menu
+            // key-repeat guard).
+            if pressed {
+                guard keysDown.insert(id).inserted else { return }
+            } else {
+                keysDown.remove(id)
+            }
+            if pressed, let capture = self.onCapture {
+                self.onCapture = nil
+                capture(id)
+                return
+            }
+            self.onRawButton?(id, pressed)
+            if let action = Prefs.shared.gamepadMap[id] {
+                self.onAction?(action, pressed)
+            }
+        }
     }
 
     @objc private func connected(_ note: Notification) {
