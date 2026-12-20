@@ -25,7 +25,7 @@ final class FirstRunView: UIView {
     private static let cLine = rgb(0x000008), cDark = rgb(0x84734a), cSoft = rgb(0xf7efa5)
     private static let cTan = rgb(0xefde94), cPaper = rgb(0xffffbd), cShine = rgb(0xffffe7)
     private static let cPanel = rgb(0xb5ad6b), cPanelEdge = rgb(0x9a9256), cPill = rgb(0x8c8448)
-    private static let cTitle = rgb(0x8c6420), cDisabled = rgb(0x6b6438), cChoice = rgb(0xff0000)
+    private static let cTitle = rgb(0x8c6420), cDisabled = rgb(0x494222), cChoice = rgb(0x850d08)
 
     /* the four 13x13 corners, as they are on the game's screen (RetroMenu) */
     private static let corner: [[String]] = [

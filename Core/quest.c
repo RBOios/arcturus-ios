@@ -74,7 +74,7 @@ u32 quest_read_vars(void) {
     return k ^ (u32)nvars;
 }
 static int var(const char *n, int len, int *known) {
-    if (n[0] == '@') return memmem(n, len, "partynumber", 11) ? party_size() : in_party(n + 1, len - 1);
+    if (n[0] == '@') return (len == 12 && !memcmp(n, "@partynumber", 12)) ? party_size() : in_party(n + 1, len - 1);
     if (n[0] == '#') return len == 5 && !memcmp(n, "#gold", 5) ? (int)rd32(GOLD) : item_count(n + 1, len - 1);
     if (n[0] == '%') { *known = 0; return 0; }                    /* a character's level: no story waits on it */
     for (u32 s = name_hash(n, len); vtab[s]; s = (s + 1) & (VHASH - 1)) { Var *v = &vars[vtab[s] - 1]; if ((int)strlen(v->name) == len && !memcmp(v->name, n, len)) return v->v; }
@@ -85,21 +85,29 @@ static int var(const char *n, int len, int *known) {
 typedef struct { const char *s; int known, flag, met; } Ex;      /* flag: asks a variable of the story; met: one that is set, and as asked */
 static void sp(Ex *e) { while (*e->s == ' ' || *e->s == '\t') e->s++; }
 static int ex_or(Ex *e);
+/* A quest flag may begin with a chapter number (2-dome-1, 3...). */
+static int decimal_token(const char *s, int len) {
+    int i = len && s[0] == '-' ? 1 : 0;
+    if (i == len) return 0;
+    for (; i < len; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
 static int ex_atom(Ex *e) {
     sp(e);
     if (*e->s == '(') { e->s++; int v = ex_or(e); sp(e); if (*e->s == ')') e->s++; return v; }
     const char *n = e->s; while (*e->s && !strchr(" \t=<>!()&|\r", *e->s)) e->s++;
     int len = (int)(e->s - n); if (!len) { e->known = 0; return 0; }
-    int a = isdigit((u8)n[0]) || n[0] == '-' ? atoi(n) : var(n, len, &e->known);
-    /* who is along or what is in the bag does not make a scene part of the story: only the script's own variables do */
-    if (!(isdigit((u8)n[0]) || n[0] == '-') && !strchr("@#%", n[0]) && !(len >= 4 && !memcmp(n, "\xc7\xec\xb4\xf5", 4))) e->flag = 1;   /* not a "헤더…" (place name) flag */
-    int story = !(isdigit((u8)n[0]) || n[0] == '-') && !strchr("@#%", n[0]) && !(len >= 4 && !memcmp(n, "\xc7\xec\xb4\xf5", 4));
+    int literal = decimal_token(n, len);
+    int a = literal ? atoi(n) : var(n, len, &e->known);
+    /* Party members, items and place-name flags are not story prerequisites. */
+    int story = !literal && !strchr("@#%", n[0]) && !(len >= 4 && !memcmp(n, "\xc7\xec\xb4\xf5", 4));
+    if (story) e->flag = 1;
     sp(e);
     char op[3] = { 0 }; int k = 0; while (k < 2 && *e->s && strchr("=<>!", *e->s)) op[k++] = *e->s++;
     if (!k) { if (story && a) e->met = 1; return a != 0; }
     sp(e); const char *m = e->s; while (*e->s && !strchr(" \t()&|\r", *e->s)) e->s++;
     int ml = (int)(e->s - m); if (!ml) { e->known = 0; return 0; }
-    int b = (isdigit((u8)m[0]) || m[0] == '-') ? atoi(m) : var(m, ml, &e->known);
+    int b = decimal_token(m, ml) ? atoi(m) : var(m, ml, &e->known);
     if (story && a && ((op[0] == '=' && a == b) || (op[0] == '>' && a > b))) e->met = 1;
     if (!strcmp(op, "=") || !strcmp(op, "==")) return a == b;
     if (!strcmp(op, "!=") || !strcmp(op, "<>")) return a != b;
@@ -121,11 +129,16 @@ static void lower(char *s) { for (; *s; s++) if (*s >= 'A' && *s <= 'Z') *s += 3
 
 /* a point of the world map: the map it leads to (data/worldmap.txt: name x y map ...) */
 static char *world;
+/* The game resolves this late-game destination to its chapter-2 archive entry. */
+static void resolve_map(char *to, int cap) {
+    lower(to);
+    if (!strcmp(to, "merhem_field01_final")) snprintf(to, cap, "2_merhem_field01_final");
+}
 static int world_map(const char *pt, char *to, int n) {
     size_t pl = strcspn(pt, " \t\r\n"); if (!pl) return 0;
     for (const char *l = world; l && *l; ) {
         while (*l == ' ' || *l == '\t' || *l == '\r' || *l == '\n') l++;
-        char m[48]; if (!strncasecmp(l, pt, pl) && (l[pl] == ' ' || l[pl] == '\t') && sscanf(l + pl, "%*s %*s %47s", m) == 1) { snprintf(to, n, "%s", m); lower(to); return 1; }
+        char m[48]; if (!strncasecmp(l, pt, pl) && (l[pl] == ' ' || l[pl] == '\t') && sscanf(l + pl, "%*s %*s %47s", m) == 1) { snprintf(to, n, "%s", m); resolve_map(to, n); return 1; }
         l = strchr(l, '\n');
     }
     return 0;
@@ -176,7 +189,7 @@ static void load_scripts(void) {
             else if (in && (is_cmd(l, "moveto") || is_cmd(l, "callmap") || is_cmd(l, "addworldmappoint"))) {
                 char to[48] = ""; int wm = l[0] == 'a' || l[0] == 'A'; const char *nl = l + (wm ? 16 : l[0] == 'm' || l[0] == 'M' ? 6 : 7); while (*nl == ' ' || *nl == '\t') nl++;
                 if (*nl > ' ' || *nl < 0) if (sscanf(nl, "%47s", to) == 1 && (!wm || world_map(to, to, sizeof to))) {
-                    lower(to);
+                    resolve_map(to, sizeof to);
                     if (strcmp(to, s->map)) { if (nlinks % 256 == 0) { Link *nl = realloc(links, (nlinks + 256) * sizeof *links); if (!nl) break; links = nl; } Link *k = &links[nlinks++]; snprintf(k->from, 48, "%s", s->map); snprintf(k->to, 48, "%s", to); snprintf(k->trig, 48, "%s", sec); k->world = wm; k->at = !wm && sscanf(nl, "%*s %d %d", &k->x, &k->z) == 2; }
                 }
             }

@@ -25,7 +25,7 @@
 
 typedef struct { char name[64]; u32 off, packed, size; int pak; } PakEnt;
 static const char *PAKS[2] = { "data.pak", "data20.pak" };   /* data20.pak adds and replaces files */
-static PakEnt *pak; static int npak; static int pak_tried;
+static PakEnt *pak; static int npak; static pthread_once_t pak_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t mmx = PTHREAD_MUTEX_INITIALIZER;
 
 static void pak_index1(int which) {
@@ -33,7 +33,7 @@ static void pak_index1(int which) {
     u32 sz = vfs_size(v); u8 t[9];
     if (sz < 16 || vfs_read(v, sz - 9, t, 9) != 9) { vfs_close(v); return; }
     u32 toc = t[0] | t[1] << 8 | t[2] << 16 | (u32)t[3] << 24, cnt = t[4] | t[5] << 8 | t[6] << 16 | (u32)t[7] << 24;
-    if (toc >= sz || cnt > 200000) { vfs_close(v); return; }
+    if (toc >= sz - 9 || cnt > 200000) { vfs_close(v); return; }
     u32 n = sz - 9 - toc; u8 *b = malloc(n); if (!b || vfs_read(v, toc, b, n) != n) { free(b); vfs_close(v); return; }
     vfs_close(v);
     PakEnt *np = realloc(pak, (npak + cnt) * sizeof *pak); if (!np) { free(b); return; } pak = np; u32 p = 0;
@@ -49,9 +49,10 @@ static void pak_index1(int which) {
     }
     free(b); emu_log("minimap: %s, %d files in all", PAKS[which], npak);
 }
-static void pak_index(void) { pak_tried = 1; pak_index1(0); pak_index1(1); }
-static u8 *pak_load(const char *name, u32 *size) {
-    if (!pak_tried) pak_index();
+static void index_archives(void) { pak_index1(0); pak_index1(1); }
+static void pak_index(void) { pthread_once(&pak_once, index_archives); }
+static u8 *pak_raw(const char *name, u32 *size) {
+    pak_index();
     PakEnt *e = NULL; for (int i = npak - 1; i >= 0 && !e; i--) if (!strcmp(pak[i].name, name)) e = &pak[i];     /* the later pak wins */
     if (!e || e->size > (64u << 20) || e->packed > (64u << 20)) return NULL;
     VFile *v = vfs_open(PAKS[e->pak]); if (!v) return NULL;
@@ -69,6 +70,7 @@ static u8 *pak_load(const char *name, u32 *size) {
                     for (u32 k = 0; k < len && o < e->size; k++, o++) out[o] = dist && dist <= o ? out[o - dist] : 0;
                 }
             }
+            if (o != e->size) { free(out); out = NULL; }
         }
     }
     free(raw); vfs_close(v);
@@ -76,9 +78,57 @@ static u8 *pak_load(const char *name, u32 *size) {
     return out;
 }
 
+/* In release 261208 these two exits name nonexistent rooms. Match the
+   original *entire* script and the command at its expected offset. Keep
+   all offsets stable so positions in existing save files remain valid. */
+typedef struct {
+    const char *path, *old_line, *new_line, *map;
+    u32 length, checksum, at;
+} ExitFix;
+static const ExitFix exits[] = {
+    {"data/2_answers.scr", "moveto a2_nswers_inter 20 180", "moveto 2_answers_inter 20 180",
+     "data/2_answers_inter.rsw", 18188, 0x999987c6u, 2207},
+    {"data/tynie_inter_first.scr", "moveto tynie_first_night 1 1", "moveto tynie_night 1 1",
+     "data/tynie_night.rsw", 49367, 0x0734f3ccu, 7672}
+};
+static const ExitFix *exit_for(const char *path) {
+    for (unsigned i = 0; i < sizeof exits / sizeof *exits; ++i)
+        if (!strcmp(path, exits[i].path)) return &exits[i];
+    return NULL;
+}
+static int fix_exit(const ExitFix *rule, u8 *s, u32 n) {
+    if (!rule || !s || n != rule->length) return 0;
+    size_t old = strlen(rule->old_line), len = strlen(rule->new_line);
+    if (len > old || rule->at > n - old || memcmp(s + rule->at, rule->old_line, old)) return 0;
+    u32 sum = 2166136261u;
+    for (u32 i = 0; i < n; i++) sum = (sum ^ s[i]) * 16777619u;
+    if (sum != rule->checksum) return 0;
+    int found = 0;
+    for (int i = 0; i < npak; ++i)
+        if (!strcmp(pak[i].name, rule->map)) { found = 1; break; }
+    if (!found) return 0;
+    memcpy(s + rule->at, rule->new_line, len);
+    memset(s + rule->at + len, ' ', old - len);
+    return 1;
+}
+static u8 *pak_load(const char *name, u32 *size) {
+    u8 *s = pak_raw(name, size);
+    if (s) fix_exit(exit_for(name), s, *size);
+    return s;
+}
+/* Called only for missing loose files, outside the VFS lock. PAK reads
+   re-enter the VFS for data.pak and data20.pak, never for another script. */
+u8 *route_script(const char *path, u32 *size) {
+    const ExitFix *rule = exit_for(path);
+    if (!rule) return NULL;
+    u8 *s = pak_raw(path, size);
+    if (s && fix_exit(rule, s, *size)) return s;
+    free(s);
+    return NULL;
+}
 u8 *mm_pak_load(const char *name, u32 *size) { return pak_load(name, size); }      /* called under mmx */
 int mm_pak_list(const char *suffix, char names[][64], int max) {
-    if (!pak_tried) pak_index();
+    pak_index();
     int n = 0, sl = (int)strlen(suffix);
     for (int i = 0; i < npak && n < max; i++) {
         int l = (int)strlen(pak[i].name); if (l <= sl || strcmp(pak[i].name + l - sl, suffix)) continue;
@@ -122,6 +172,15 @@ static int read_str(u32 a, char *out, int n) {
     memcpy(out, M + p, len); out[len] = 0; return 1;
 }
 /* walking freely: field screen 0 (6 is a scripted scene), control on, no talk box, no window */
+// The game's dialogue panels use the lower part of the field picture.
+int emu_story_text(void) {
+    extern volatile u32 game_loop;
+    if (!M || game_loop != 0x49ACE4) return 0;
+    u32 f = rd32(FRAME_PTR);
+    if (!gok(f, 0xB58) || rd32(f) != VT_FIELD) return 0;
+    u32 mode = rd32(f + 0x64);
+    return mode == 6 || (mode == 0 && (rd32(f + 0x910) || rd32(f + 0x934)));
+}
 static int field_free(const u32 *k) { return k[0] && !k[1] && !k[2] && !k[3]; }
 /* the party on the field: returns 1 and fills map name and position */
 static int field_state(char *map, int n, float *x, float *z, float *yaw) {
@@ -129,10 +188,10 @@ static int field_state(char *map, int n, float *x, float *z, float *yaw) {
     u32 f = rd32(FRAME_PTR);
     extern volatile u32 game_loop;
     if (game_loop != 0x49ACE4) return 0;              /* the quit box and the like run loops of their own over the field */
-    if (!gok(f, 0x100) || rd32(f) != VT_FIELD) return 0;
+    if (!gok(f, 0xB58) || rd32(f) != VT_FIELD) return 0;
     u32 st = rd32(f + 0x64); if (st != 0 && st != 6) return 0;
     {   /* the party can be walked only outside talk, scripted scenes and windows */
-        u32 k[5] = { rd32(f + 0x968), rd32(f + 0x910), rd32(f + 0x934), rd32(f + 0xB54), rd32(f + 0x520) };
+        u32 k[4] = { rd32(f + 0x968), rd32(f + 0x910), rd32(f + 0x934), rd32(f + 0xB54) };
         if (st != 0 || !field_free(k)) return 0;
     }
     u32 ctx = rd32(f + 8), view = rd32(f + 4);
@@ -212,7 +271,10 @@ static void load_map(const char *name) {
         int w, h; memcpy(&w, g + 6, 4); memcpy(&h, g + 10, 4);
         if (w > 0 && h > 0 && w <= 1024 && h <= 1024 && n >= 14 + (u32)w * h * 20) {
             gw_ = w; gh_ = h; cell = malloc((size_t)w * h); hgt = malloc((size_t)w * h * 4); seen = calloc((size_t)w * h, 1);
-            for (int i = 0; i < w * h; i++) {
+            if (!cell || !hgt || !seen) {
+                free(cell); free(hgt); free(seen); cell = NULL; hgt = NULL; seen = NULL; gw_ = gh_ = 0;
+            }
+            for (int i = 0; i < gw_ * gh_; i++) {
                 const u8 *p = g + 14 + (size_t)i * 20; u32 t; float hh[4]; memcpy(hh, p, 16); memcpy(&t, p + 16, 4);
                 cell[i] = t == 0 ? 0 : t == 3 ? 2 : 1; hgt[i] = (hh[0] + hh[1] + hh[2] + hh[3]) / 4;
             }

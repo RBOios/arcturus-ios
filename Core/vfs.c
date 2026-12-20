@@ -189,6 +189,17 @@ int vfs_notfound_first(const char *rel) {
     return first;
 }
 
+extern u8 *route_script(const char *path, u32 *size);
+/* Do not shadow a newer publisher archive, file on disk, or a deleted override. */
+static u8 *fallback_script(const char *rel, u32 *size) {
+    if (strcmp(rel, "data/tynie_inter_first.scr") && strcmp(rel, "data/2_answers.scr")) return NULL;
+    if (is_deleted(rel)) return NULL;
+    for (int n = 21; n <= 99; n++) {
+        char path[32]; snprintf(path, sizeof path, "data%d.pak", n);
+        if (src_entry(path)) return NULL;
+    }
+    return route_script(rel, size);
+}
 int vfs_stat(const char *rel, u32 *size) {
     char hp[1200]; overlay_path(rel, hp, sizeof hp);
     struct stat st;
@@ -197,10 +208,15 @@ int vfs_stat(const char *rel, u32 *size) {
     if (neg_hit(rel)) return 0;
     Entry *e = src_entry(rel);
     if (e) { if (size) *size = e->usize; return 1; }
+    u32 n = 0;
+    u8 *script = fallback_script(rel, &n);
+    if (script) { free(script); if (size) *size = n; return 1; }
     char full[1024]; snprintf(full, sizeof full, "%s%s%s", root_prefix, rel, *rel ? "/" : "");
     size_t l = strlen(full);
     for (int i = 0; i < nents; i++) if (!strncmp(ents[i].name, full, l)) return 2;
-    neg_add(rel);
+    /* the two corrected scripts are not negative-cached: vfs_open retries the
+       fallback, so vfs_stat must not report them missing from the cache */
+    if (strcmp(rel, "data/tynie_inter_first.scr") && strcmp(rel, "data/2_answers.scr")) neg_add(rel);
     return 0;
 }
 
@@ -242,14 +258,15 @@ struct VFile { FILE *f; u64 off; u32 size; u8 *mem; Entry *e; Idx *x; Dec d[NDEC
 #define RC_SIZE 65536
 VFile *vfs_open(const char *rel) {
     char hp[1200]; overlay_path(rel, hp, sizeof hp);
-    struct stat st; VFile *v = NULL;
+    struct stat st; VFile *v = NULL; Entry *e = NULL; int loose = 0;
     pthread_mutex_lock(&vmx);
     if (!stat(hp, &st) && !S_ISDIR(st.st_mode)) {
+        loose = 1;
         FILE *f = fopen(hp, "rb");
         if (f) { v = calloc(1, sizeof *v); v->f = f; v->size = (u32)st.st_size; setvbuf(f, NULL, _IONBF, 0); }
         goto out;
     }
-    Entry *e = src_entry(rel);
+    e = src_entry(rel);
     if (!e) goto out;
     FILE *f = fopen(zip_mode ? zip_path : e->host, "rb");
     if (!f) goto out;
@@ -270,6 +287,15 @@ VFile *vfs_open(const char *rel) {
     if (!v->x) { fclose(f); free(v); v = NULL; }
 out:
     pthread_mutex_unlock(&vmx);
+    if (!v && !e && !loose) {
+        u32 n = 0;
+        u8 *script = fallback_script(rel, &n);
+        if (script) {
+            v = calloc(1, sizeof *v);
+            if (!v) free(script);
+            else { v->mem = script; v->size = n; emu_log("route: corrected %s", rel); }
+        }
+    }
     return v;
 }
 void vfs_close(VFile *v) {

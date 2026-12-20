@@ -158,6 +158,17 @@ final class VPadView: UIView {
     }
     func reloadFont() { setNeedsDisplay() }
 
+    /// Keep status messages clear of the top row of controls: how far the
+    /// shoulder pills reach in from either edge on a wide screen
+    /// (Android VPad.statusInset; no fold mode on iOS).
+    func statusInset() -> CGFloat {
+        if bounds.height > bounds.width { return 0 }
+        var edge: CGFloat = 0
+        for i in [5, 6, 10, 11] where !hid[i] && pill[i].minY < bounds.height * 0.25 {
+            edge = max(edge, min(pill[i].maxX, bounds.width - pill[i].minX))
+        }
+        return edge
+    }
     /// The bottom of the shoulder row at the top of a wide screen (0 on an
     /// upright one): things drawn up there go below it.
     func topRowBottom() -> CGFloat {
@@ -199,7 +210,16 @@ final class VPadView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         if bounds.size != lastSize {
+            // Rotating mid-edit keeps the edits under the orientation they
+            // were made in, and nothing stays held across the change
+            // (Android VPad.onSizeChanged).
+            if editing && lastSize != .zero {
+                saveLayout(upright: lastSize.height > lastSize.width)
+                sel = -1
+                dragTouch = nil
+            }
             lastSize = bounds.size
+            releaseAll()
             loadLayout()
             layout()
         }
@@ -216,7 +236,8 @@ final class VPadView: UIView {
         guard w > 0, h > 0 else { return }
         let upright = h > w
         let base = upright ? min(w * 0.17, 78) : min(h * 0.2, 78)
-        dpR = base * scale
+        // A large pad still fits the screen (Android 1.3.2 cap).
+        dpR = min(base * scale, upright ? min(w * 0.21, h * 0.15) : min(h * 0.205, w * 0.15))
         let m = max(min(w, h) * 0.04, 12), br = dpR * 0.37, off = dpR * 0.68
         stR = dpR * 0.72
         // Upright arrangement follows the Android reference video: the
@@ -322,7 +343,7 @@ final class VPadView: UIView {
             hid[i] = f[4] == "1"
         }
     }
-    private func saveLayout() {
+    private func saveLayout(upright: Bool) {
         var parts: [String] = []
         for i in 0..<VPadView.n {
             if ox[i] == 0 && oy[i] == 0 && sc[i] == 1 && !hid[i] { continue }
@@ -352,7 +373,7 @@ final class VPadView: UIView {
         guard editing else { return }
         editing = false
         sel = -1
-        saveLayout()
+        saveLayout(upright: upright)
         alpha = opacity
         setNeedsDisplay()
         editDone?()
@@ -439,6 +460,11 @@ final class VPadView: UIView {
                 if d <= r * r && d < bd { bd = d; best = i }
             }
             return best
+        }
+        // The drawn button wins over the enlarged hit area of a nearby
+        // stick or direction pad (Android 1.3.2).
+        for i in VPadView.firstPill..<VPadView.stick where !hid[i] && pill[i].contains(CGPoint(x: x, y: y)) {
+            return i
         }
         if !hid[0] {
             let dx = x - cx[0], dy = y - cy[0]
@@ -623,8 +649,45 @@ final class VPadView: UIView {
     private static let text = UIColor(red: 1, green: 0xE9 / 255, blue: 0x86 / 255, alpha: 0xE0 / 255)
     private static let textOn = UIColor(red: 0x12 / 255, green: 0x02 / 255, blue: 0x02 / 255, alpha: 1)
 
+    /* Dialogue fade (Android 1.3.4): while story text is up on a wide
+       screen, the part of the pad over the text panel (the picture's
+       lower 28%) is drawn at 26/255 so the dialogue stays readable.
+       Touch geometry is unchanged. */
+    private var dialogue = CGRect.zero
+    private var storyText = false
+    func setPicture(_ r: CGRect) {
+        dialogue = CGRect(x: r.minX, y: r.minY + 0.72 * r.height,
+                          width: r.width, height: 0.28 * r.height)
+        if storyText { setNeedsDisplay() }
+    }
+    func setStoryText(_ active: Bool) {
+        if storyText != active {
+            storyText = active
+            setNeedsDisplay()
+        }
+    }
+
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        if storyText && !editing && !firstRunMode && !upright && !dialogue.isEmpty {
+            ctx.saveGState()
+            ctx.addRect(bounds)
+            ctx.addRect(dialogue)
+            ctx.clip(using: .evenOdd)
+            drawControls(ctx)
+            ctx.restoreGState()
+            ctx.saveGState()
+            ctx.clip(to: dialogue)
+            ctx.setAlpha(26 / 255)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            drawControls(ctx)
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        } else {
+            drawControls(ctx)
+        }
+    }
+    private func drawControls(_ ctx: CGContext) {
         if editing {
             ctx.setFillColor(UIColor(white: 0, alpha: 0x88 / 255).cgColor)
             ctx.fill(bounds)

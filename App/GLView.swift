@@ -43,6 +43,10 @@ final class GLView: UIView {
     /// (Android place 1, "위쪽에 붙이기"). Upright screens already sit at
     /// the top; stretch fills the screen either way.
     var placeTop = false { didSet { setNeedsDisplay() } }
+    /// Called once when the first real frame is presented (startup hint).
+    var onFirstFrame: (() -> Void)?
+    private var frameShown = false
+    func resetFrameShown() { frameShown = false }
 
     /// Where the picture sits inside this view, in points (top-left origin).
     /// Touch input maps through this rect into game coordinates.
@@ -72,8 +76,18 @@ final class GLView: UIView {
         }
         switch aspectMode {
         case 1:
-            let k = max(1, min(Int(vw / gameSize.width), Int(vh / gameSize.height)))
-            let dw = gameSize.width * CGFloat(k), dh = gameSize.height * CGFloat(k)
+            // Integer magnification only when the original frame fits;
+            // below 1x it falls back to keep-aspect instead of clipping
+            // (Android ScreenLayout).
+            let fit = min(vw / gameSize.width, vh / gameSize.height)
+            if fit >= 1 {
+                let k = fit.rounded(.down)
+                let dw = gameSize.width * k, dh = gameSize.height * k
+                return CGRect(x: (vw - dw) / 2, y: topY(dh), width: dw, height: dh)
+            }
+            let aspect = gameSize.width / gameSize.height
+            var dw = vw, dh = vw / aspect
+            if dh > vh { dh = vh; dw = vh * aspect }
             return CGRect(x: (vw - dw) / 2, y: topY(dh), width: dw, height: dh)
         case 2:
             return bounds
@@ -278,6 +292,10 @@ final class GLView: UIView {
         }
         glBindRenderbuffer(GLenum(GL_RENDERBUFFER), renderbuffer)
         context.presentRenderbuffer(Int(GL_RENDERBUFFER))
+        if !frameShown && tex != 0 {
+            frameShown = true
+            onFirstFrame?()
+        }
         presentedTex = GLuint(tex)
         presentedRect = r
         presentedDrawable = drawable

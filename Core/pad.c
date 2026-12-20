@@ -59,8 +59,10 @@ static int map_jump(int dx, int dy, int only_if_free) {
 /* choice of the scenario on the map of the continent: the arrows jump between the two regions on offer */
 static int scen_jump(int dx, int dy, int only_if_free) {
     static const u8 at[3][2] = { { 33, 63 }, { 65, 60 }, { 67, 33 } };
-    u32 f = rd32(0x6A4758), v = rd32(f + 0x30); if (v < 0x10000 || v >= 0x1C000000) return 0;
+    u32 f = rd32(0x6A4758); if (!gok(f, 0x84)) return 0;
+    u32 v = rd32(f + 0x30); if (!gok(v, 0x20) || v >= 0x1C000000) return 0;
     int w = (int)rd32(v + 0x18), h = (int)rd32(v + 0x1C), px = (int)rd32(0x6A469C), py = (int)rd32(0x6A46A0), r = rd32(f + 0x80) == 2 ? 2 : 1, cur = -1;
+    if (w <= 0 || h <= 0) return 0;
     for (int i = 0; i < 2; i++) { int k = i ? r : 0; if (abs(px * 100 / w - at[k][0]) < 7 && abs(py * 100 / h - at[k][1]) < 12) cur = i; }
     if (only_if_free && cur >= 0) return 0;
     int to = cur < 0 ? dx > 0 || dy < 0 : dx ? dx > 0 : !cur; if (to) to = r;

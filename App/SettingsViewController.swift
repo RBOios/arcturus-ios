@@ -8,6 +8,12 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
     var onChange: (() -> Void)?
     /// Opens the virtual-pad layout editor on the game screen.
     var onEditPad: (() -> Void)?
+    /// Index into Prefs.gameResolutions of the running game, if any:
+    /// changing away from it restarts and drops the auto-resume state,
+    /// which is confirmed first (Android 1.3.2).
+    var runningGameRes: Int?
+    /// Confirmed resolution change: restart into the new size.
+    var onApplyResolution: (() -> Void)?
     private let prefs = Prefs.shared
     private var valueLabels: [String: UILabel] = [:]
 
@@ -41,27 +47,44 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         // 화면
         stack.addArrangedSubview(header("화면"))
         stack.addArrangedSubview(segmentedRow("게임 해상도 (다시 시작 필요)",
-            items: ["640", "800", "1024", "1280HD", "1280"], selected: prefs.gameRes) { [weak self] i in
-            self?.prefs.gameRes = i; self?.changed()
+            items: ["640", "800", "1024", "1280HD", "1280"], selected: prefs.gameRes) { [weak self] i, seg in
+            guard let self else { return }
+            guard let running = self.runningGameRes, i != running else {
+                self.prefs.gameRes = i; self.changed(); return
+            }
+            let alert = UIAlertController(
+                title: "해상도를 바꾸고 다시 시작할까요?",
+                message: "저장하지 않은 진행과 자동 이어하기가 사라집니다.\n빠른 저장 슬롯과 게임 내 저장은 유지됩니다.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "취소", style: .cancel) { [weak self] _ in
+                seg.selectedSegmentIndex = self?.prefs.gameRes ?? running
+            })
+            alert.addAction(UIAlertAction(title: "자동 이어하기를 지우고 다시 시작", style: .destructive) { [weak self] _ in
+                guard let self else { return }
+                self.prefs.gameRes = i
+                self.changed()
+                self.onApplyResolution?()
+            })
+            self.present(alert, animated: true)
         })
         stack.addArrangedSubview(segmentedRow("그래픽 선명도",
-            items: ["1배", "2배", "3배", "4배"], selected: prefs.scale - 1) { [weak self] i in
+            items: ["1배", "2배", "3배", "4배"], selected: prefs.scale - 1) { [weak self] i, _ in
             self?.prefs.scale = i + 1; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("화면 비율",
-            items: ["비율 유지", "정수배", "늘리기"], selected: prefs.aspect) { [weak self] i in
+            items: ["비율 유지", "정수배", "늘리기"], selected: prefs.aspect) { [weak self] i, _ in
             self?.prefs.aspect = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("화면 필터",
-            items: ["선명하게", "부드럽게"], selected: prefs.filter) { [weak self] i in
+            items: ["선명하게", "부드럽게"], selected: prefs.filter) { [weak self] i, _ in
             self?.prefs.filter = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("화면 위치",
-            items: ["가운데", "위쪽에 붙이기"], selected: prefs.place) { [weak self] i in
+            items: ["가운데", "위쪽에 붙이기"], selected: prefs.place) { [weak self] i, _ in
             self?.prefs.place = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("화면 방향",
-            items: ["자동", "가로 고정", "세로 고정"], selected: prefs.orientation) { [weak self] i in
+            items: ["자동", "가로 고정", "세로 고정"], selected: prefs.orientation) { [weak self] i, _ in
             self?.prefs.orientation = i; self?.changed()
         })
 
@@ -71,24 +94,24 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
             self?.prefs.minimap = on; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("미니맵 방향",
-            items: ["북쪽 고정", "시점 따라 회전"], selected: prefs.minimapRotate) { [weak self] i in
+            items: ["북쪽 고정", "시점 따라 회전"], selected: prefs.minimapRotate) { [weak self] i, _ in
             self?.prefs.minimapRotate = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("미니맵 배율",
-            items: ["가까이", "보통", "넓게"], selected: prefs.minimapZoom) { [weak self] i in
+            items: ["가까이", "보통", "넓게"], selected: prefs.minimapZoom) { [weak self] i, _ in
             self?.prefs.minimapZoom = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("NPC 대화 거리",
-            items: ["원작 그대로", "넓게", "아주 넓게"], selected: prefs.talkRange) { [weak self] i in
+            items: ["원작 그대로", "넓게", "아주 넓게"], selected: prefs.talkRange) { [weak self] i, _ in
             self?.prefs.talkRange = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("배속 배율",
             items: ["2배", "3배", "4배", "6배", "8배"],
-            selected: [2, 3, 4, 6, 8].firstIndex(of: prefs.ffSpeed) ?? 1) { [weak self] i in
+            selected: [2, 3, 4, 6, 8].firstIndex(of: prefs.ffSpeed) ?? 1) { [weak self] i, _ in
             self?.prefs.ffSpeed = [2, 3, 4, 6, 8][i]; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("배속 방식",
-            items: ["누르는 동안만", "누르면 고정"], selected: prefs.ffMode) { [weak self] i in
+            items: ["누르는 동안만", "누르면 고정"], selected: prefs.ffMode) { [weak self] i, _ in
             self?.prefs.ffMode = i; self?.changed()
         })
         stack.addArrangedSubview(switchRow("자동 이어하기", on: prefs.autoResume) { [weak self] on in
@@ -107,11 +130,11 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         // 조작
         stack.addArrangedSubview(header("조작"))
         stack.addArrangedSubview(segmentedRow("가상 패드",
-            items: ["자동", "켜기", "끄기"], selected: prefs.padMode) { [weak self] i in
+            items: ["자동", "켜기", "끄기"], selected: prefs.padMode) { [weak self] i, _ in
             self?.prefs.padMode = i; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("가상 패드 크기",
-            items: ["작게", "보통", "크게"], selected: prefs.padSize) { [weak self] i in
+            items: ["작게", "보통", "크게"], selected: prefs.padSize) { [weak self] i, _ in
             self?.prefs.padSize = i; self?.changed()
         })
         stack.addArrangedSubview(stepperRow("가상 패드 투명도", key: "opacity", value: prefs.padOpacity,
@@ -119,14 +142,14 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
             self?.prefs.padOpacity = v; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("가상 패드 왼쪽 조작",
-            items: ["십자키", "아날로그 스틱"], selected: prefs.leftStick ? 1 : 0) { [weak self] i in
+            items: ["십자키", "아날로그 스틱"], selected: prefs.leftStick ? 1 : 0) { [weak self] i, _ in
             self?.prefs.leftStick = i == 1; self?.changed()
         })
         stack.addArrangedSubview(switchRow("스틱으로 포인터 조작", on: prefs.mouseMode) { [weak self] on in
             self?.prefs.mouseMode = on; self?.changed()
         })
         stack.addArrangedSubview(segmentedRow("포인터 속도",
-            items: ["느리게", "보통", "빠르게"], selected: prefs.cursorSpeed) { [weak self] i in
+            items: ["느리게", "보통", "빠르게"], selected: prefs.cursorSpeed) { [weak self] i, _ in
             self?.prefs.cursorSpeed = i; self?.changed()
         })
         stack.addArrangedSubview(buttonRow("가상 패드 배치 편집") { [weak self] in
@@ -217,10 +240,12 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     private func segmentedRow(_ title: String, items: [String], selected: Int,
-                              action: @escaping (Int) -> Void) -> UIView {
+                              action: @escaping (Int, UISegmentedControl) -> Void) -> UIView {
         let seg = UISegmentedControl(items: items)
         seg.selectedSegmentIndex = min(max(0, selected), items.count - 1)
-        seg.addAction(UIAction { [weak seg] _ in action(seg?.selectedSegmentIndex ?? 0) }, for: .valueChanged)
+        seg.addAction(UIAction { [weak seg] _ in
+            if let seg { action(seg.selectedSegmentIndex, seg) }
+        }, for: .valueChanged)
         return row(title, seg)
     }
 
