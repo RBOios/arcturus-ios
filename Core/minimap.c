@@ -15,6 +15,7 @@
                bytes after the start of the name, a placed model (kind 1: chests, switches) 212 bytes after it
      .scr      text, CP949: "addcompasspoint <name> <x> <z>" and "<trigger>::Enter" blocks */
 #include "emu.h"
+#include "api.h"
 #include "vfs.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -78,7 +79,7 @@ static u8 *pak_raw(const char *name, u32 *size) {
     return out;
 }
 
-/* In release 261208 these two exits name nonexistent rooms. Match the
+/* Correct known destination typos in release 261208. Match the
    original *entire* script and the command at its expected offset. Keep
    all offsets stable so positions in existing save files remain valid. */
 typedef struct {
@@ -89,20 +90,26 @@ static const ExitFix exits[] = {
     {"data/2_answers.scr", "moveto a2_nswers_inter 20 180", "moveto 2_answers_inter 20 180",
      "data/2_answers_inter.rsw", 18188, 0x999987c6u, 2207},
     {"data/tynie_inter_first.scr", "moveto tynie_first_night 1 1", "moveto tynie_night 1 1",
-     "data/tynie_night.rsw", 49367, 0x0734f3ccu, 7672}
+     "data/tynie_night.rsw", 49367, 0x0734f3ccu, 7672},
+    /* Reuse one separator space for the missing n. */
+    {"data/tra_training.ini", "load    rsw \ttra_trainig.rsw", "load   rsw \ttra_training.rsw",
+     "data/tra_training.rsw", 30, 0x7d5a21b9u, 0}
 };
 static const ExitFix *exit_for(const char *path) {
     for (unsigned i = 0; i < sizeof exits / sizeof *exits; ++i)
         if (!strcmp(path, exits[i].path)) return &exits[i];
     return NULL;
 }
+static u32 script_checksum(const u8 *s, u32 n) {
+    u32 sum = 2166136261u;
+    for (u32 i = 0; i < n; i++) sum = (sum ^ s[i]) * 16777619u;
+    return sum;
+}
 static int fix_exit(const ExitFix *rule, u8 *s, u32 n) {
     if (!rule || !s || n != rule->length) return 0;
     size_t old = strlen(rule->old_line), len = strlen(rule->new_line);
     if (len > old || rule->at > n - old || memcmp(s + rule->at, rule->old_line, old)) return 0;
-    u32 sum = 2166136261u;
-    for (u32 i = 0; i < n; i++) sum = (sum ^ s[i]) * 16777619u;
-    if (sum != rule->checksum) return 0;
+    if (script_checksum(s, n) != rule->checksum) return 0;
     int found = 0;
     for (int i = 0; i < npak; ++i)
         if (!strcmp(pak[i].name, rule->map)) { found = 1; break; }
@@ -111,18 +118,49 @@ static int fix_exit(const ExitFix *rule, u8 *s, u32 n) {
     memset(s + rule->at + len, ' ', old - len);
     return 1;
 }
+/* In 261208 the training room has the exit object, but its matching
+   Enter handler is in island2.scr. Keep the original script and all
+   existing offsets intact. Only pair the four known archive entries. */
+static int matches_resource(const char *path, u32 len, u32 checksum) {
+    u32 n = 0;
+    u8 *p = pak_raw(path, &n);
+    int ok = p && n == len && script_checksum(p, n) == checksum;
+    free(p);
+    return ok;
+}
+static int add_training_exit(u8 **script, u32 *size) {
+    if (!*script || *size != 248 || script_checksum(*script, *size) != 0x066862a5u) return 0;
+    if (!matches_resource("data/tra_training.rsw", 70822, 0xca2ecfe3u) ||
+        !matches_resource("data/tra_field02.rsw", 120306, 0xdd7bb081u)) return 0;
+    u32 len = 0;
+    u8 *handler = pak_raw("data/island2.scr", &len);
+    if (!handler || len != 69 || script_checksum(handler, len) != 0x9097c6c5u) {
+        free(handler);
+        return 0;
+    }
+    u8 *joined = realloc(*script, *size + len + 1);
+    if (!joined) { free(handler); return 0; }
+    memcpy(joined + *size, handler, len);
+    free(handler);
+    *script = joined;
+    *size += len;
+    joined[*size] = 0;
+    emu_log("route: restored training exit");
+    return 1;
+}
 static u8 *pak_load(const char *name, u32 *size) {
     u8 *s = pak_raw(name, size);
-    if (s) fix_exit(exit_for(name), s, *size);
+    if (s && !strcmp(name, "data/tra_training.scr")) add_training_exit(&s, size);
+    else if (s) fix_exit(exit_for(name), s, *size);
     return s;
 }
 /* Called only for missing loose files, outside the VFS lock. PAK reads
    re-enter the VFS for data.pak and data20.pak, never for another script. */
 u8 *route_script(const char *path, u32 *size) {
     const ExitFix *rule = exit_for(path);
-    if (!rule) return NULL;
+    if (!size || (!rule && strcmp(path, "data/tra_training.scr"))) return NULL;
     u8 *s = pak_raw(path, size);
-    if (s && fix_exit(rule, s, *size)) return s;
+    if (s && (rule ? fix_exit(rule, s, *size) : add_training_exit(&s, size))) return s;
     free(s);
     return NULL;
 }
@@ -324,12 +362,29 @@ static void flood(int c0, int r0) {
     int w = gw_, h = gh_; if (c0 < 0 || r0 < 0 || c0 >= w || r0 >= h) return;
     /* the party may stand on an edge cell: start from the nearest walkable one */
     int best = -1, bd = 1 << 30;
-    for (int dr = -4; dr <= 4; dr++) for (int dc = -4; dc <= 4; dc++) { int c = c0 + dc, r = r0 + dr; if (c >= 0 && r >= 0 && c < w && r < h && cell[r * w + c] != 1 && dc * dc + dr * dr < bd) { bd = dc * dc + dr * dr; best = r * w + c; } }
+    /* A few scripted arrivals are five cells from the first walkable tile.
+       Preserve the existing anchor whenever the original search succeeds. */
+    for (int radius = 4; radius <= 5 && best < 0; ++radius) {
+        for (int dr = -radius; dr <= radius; ++dr) {
+            for (int dc = -radius; dc <= radius; ++dc) {
+                int c = c0 + dc, r = r0 + dr, distance = dc * dc + dr * dr;
+                if (c < 0 || r < 0 || c >= w || r >= h || distance >= bd) continue;
+                if (cell[r * w + c] == 1) continue;
+                bd = distance;
+                best = r * w + c;
+            }
+        }
+    }
     if (best < 0 || seen[best]) return;
     /* rooms of an inside map float in a void whose cells are "walkable" at height 0: standing on a floor that is not
        at 0, keep to such floors */
     int novoid = hgt[best] != 0;
     int *q = malloc(sizeof(int) * (size_t)w * h), qh = 0, qt = 0; if (!q) return;
+    /* The same map file can host many detached interiors. A save restore or
+       an in-map transfer can land in another one without calling load_map.
+       Only the current component belongs in the map bounds and quest search.
+       Wait until we have a valid starting cell and queue before clearing. */
+    memset(seen, 0, (size_t)w * h);
     q[qt++] = best; seen[best] = 1;
     while (qh < qt) {
         int i = q[qh++], c = i % w, r = i / w;
@@ -348,9 +403,23 @@ int mm_reached(float x, float z) {
 
 /* ---- frontend API ---- */
 /* out: serial, x, z, yaw. 0 when the party is not walking a field map */
-int emu_minimap_state(float *out) {
+void emu_capture_field(FieldTag *tag) {
+    float x, z, yaw;
+    memset(tag, 0, sizeof *tag);
+    if (!M || !field_state(tag->name, sizeof tag->name, &x, &z, &yaw)) tag->name[0] = 0;
+}
+
+static int field_matches(const FieldTag *tag, const char *map) {
+    return !tag || (tag->name[0] && !strcmp(tag->name, map));
+}
+
+/* Route queries can run without a display. The Android overlay additionally
+   requires the live field to match the frame acquired by its GL thread. */
+int emu_minimap_state(float *out) { return emu_minimap_for_frame(out, NULL); }
+
+int emu_minimap_for_frame(float *out, const FieldTag *tag) {
     char map[64]; float x, z, yaw;
-    if (!field_state(map, sizeof map, &x, &z, &yaw)) return 0;
+    if (!M || !field_state(map, sizeof map, &x, &z, &yaw) || !field_matches(tag, map)) return 0;
     pthread_mutex_lock(&mmx);
     if (strcmp(map, cur_map)) load_map(map);
     if (gw_ && seen) {

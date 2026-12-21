@@ -75,6 +75,7 @@ final class JournalViewController: UIViewController {
             let b = UIButton(type: .system)
             b.setTitle("다시 보기", for: .normal)
             b.titleLabel?.font = .preferredFont(forTextStyle: .body)
+            b.titleLabel?.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
             b.contentHorizontalAlignment = .left
             b.addAction(UIAction { [weak self] _ in self?.rebuild() }, for: .touchUpInside)
             stack.addArrangedSubview(b)
@@ -85,11 +86,13 @@ final class JournalViewController: UIViewController {
         let t = UILabel()
         t.text = row.title
         t.font = .preferredFont(forTextStyle: .body)
+        t.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         t.numberOfLines = 0
         guard let value = row.value, !value.isEmpty else { return t }
         let v = UILabel()
         v.text = value
         v.font = .preferredFont(forTextStyle: .body)
+        v.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         v.textColor = .secondaryLabel
         v.numberOfLines = 0
         v.textAlignment = .right

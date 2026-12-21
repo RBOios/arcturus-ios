@@ -212,7 +212,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                     message: "세이브 복구에 실패했습니다. 저장 공간을 확인하고 앱을 다시 열어 주세요.",
                     preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "닫기", style: .default))
-                self?.present(alert, animated: true)
+                self?.presentMenuSized(alert, animated: true)
             }
         }
         refreshOverlay()
@@ -224,10 +224,6 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         }
         glView.onFirstFrame = { [weak self] in self?.hideStartupHint() }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
-        // Dialogue fade follows the story text at Android's 100 ms poll.
-        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            self?.pollStoryText()
-        }
 
         NotificationCenter.default.addObserver(self, selector: #selector(willResignActive),
                                                name: UIApplication.willResignActiveNotification, object: nil)
@@ -242,7 +238,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         vpad.layoutInset = view.safeAreaInsets
         vpad.layoutIfNeeded()
         glView.pictureTop = view.safeAreaInsets.top
-        vpad.setPicture(glView.pictureRect())
+        refreshSpeechSize()
         // Status messages stay clear of the shoulder row (Android
         // statusInset): cap the OSD width between the top pills.
         let inset = vpad.isHidden ? 0 : vpad.statusInset()
@@ -432,24 +428,56 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         startupHint.isHidden = true
     }
 
-    /* Dialogue fade (Android 1.3.4): emu_story_text is a core function
-       merged separately; looked up dynamically so this file builds and
-       runs whether or not the core has it yet. */
-    private typealias StoryTextFn = @convention(c) () -> Int32
-    private var storyTextFn: StoryTextFn?
-    private var storyTextLookedUp = false
-    private func pollStoryText() {
-        if !storyTextLookedUp {
-            storyTextLookedUp = true
-            if let handle = dlopen(nil, RTLD_NOW),
-               let sym = dlsym(handle, "emu_story_text") {
-                storyTextFn = unsafeBitCast(sym, to: StoryTextFn.self)
-            }
+    /// Dialogue text size + pad bounds to the core (Android 1.3.14
+    /// refreshPicture -> Native.setSpeechSize): the percent and the
+    /// visible controls as x0,y0,x1,y1 boxes in game coordinates, so
+    /// enlarged dialogue keeps clear of the pad instead of the pad
+    /// fading over it. Called on every layout (picture or pad moved,
+    /// rotated, custom placement) and from applySettings (percent, pad
+    /// size/visibility changed), like Android's layout listeners plus
+    /// the settings adjust. Unconditional on `started`, as on Android:
+    /// the core just stores it until dialogue is drawn.
+    private func refreshSpeechSize() {
+        let pic = glView.pictureRect()
+        guard pic.width > 0, pic.height > 0 else { return }
+        let bounds = vpad.readingBounds(picture: pic, gameW: gameW, gameH: gameH)
+        // A non-nil pointer even with no boxes (pad hidden), like the
+        // fixed stack array in Android's glue.
+        var boxes = bounds.isEmpty ? [Int32(0)] : bounds
+        gfx_speech_size(Int32(prefs.textSize(speech: true)), &boxes,
+                        Int32(bounds.count / 4))
+    }
+
+    /// Menu text size (Android 1.3.14 RetroMenu.setTextPercent). The iOS
+    /// menu is the START action sheet and the sheets under it (settings,
+    /// slots, journal, button settings), not a RetroMenu panel, so the
+    /// percent maps to the nearest Dynamic Type category and is forced
+    /// on each presented sheet; their labels follow it through
+    /// adjustsFontForContentSizeCategory. 100% is the default category,
+    /// so this is absolute like Android's, not relative to the system
+    /// text size. The first-run boxes stay at 100%, as Android's
+    /// MainActivity menu does.
+    private var menuContentSizeCategory: UIContentSizeCategory {
+        switch prefs.textIndex(speech: false) {
+        case 1: return .extraLarge            // 115%
+        case 2: return .extraExtraExtraLarge  // 130%
+        case 3: return .accessibilityMedium   // 150%
+        default: return .large                // 100%
         }
-        let active = started && !quitting && !userPaused && !fullMapOpen
-            && !journalOpen && presentedViewController == nil
-            && (storyTextFn?() ?? 0) != 0
-        vpad.setStoryText(active)
+    }
+    private func applyMenuTextSize(to vc: UIViewController) {
+        let category = menuContentSizeCategory
+        if #available(iOS 17.0, *) {
+            vc.traitOverrides.preferredContentSizeCategory = category
+        } else {
+            setOverrideTraitCollection(
+                UITraitCollection(preferredContentSizeCategory: category), forChild: vc)
+        }
+    }
+    /// Present a menu sheet at the menu text size.
+    private func presentMenuSized(_ vc: UIViewController, animated: Bool = true) {
+        applyMenuTextSize(to: vc)
+        present(vc, animated: animated)
     }
 
     private func showOSD(_ text: String) {
@@ -662,6 +690,13 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             emu_pad_speed([Float(260), 420, 680][min(2, max(0, prefs.cursorSpeed))])
             emu_mouse_enable(prefs.mouseMode ? 1 : 0)
         }
+        // Text sizes (1.3.14): the dialogue percent/bounds go to the core
+        // now (pad size or visibility may have just changed too), and a
+        // menu sheet already up (the settings sheet itself) rescales.
+        refreshSpeechSize()
+        if let presented = presentedViewController {
+            applyMenuTextSize(to: presented)
+        }
         view.setNeedsLayout()
     }
 
@@ -765,7 +800,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 self?.journalOpen = false
                 self?.updatePause()
             }
-            self.present(UINavigationController(rootViewController: vc), animated: true)
+            self.presentMenuSized(UINavigationController(rootViewController: vc), animated: true)
         }
     }
 
@@ -805,7 +840,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         }
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         anchorPopover(sheet)
-        present(sheet, animated: true)
+        presentMenuSized(sheet, animated: true)
     }
 
     /// A line to read and close; the game resumes when it is dismissed.
@@ -817,7 +852,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             self?.updatePause()
         })
         anchorPopover(alert)
-        DispatchQueue.main.async { [weak self] in self?.present(alert, animated: true) }
+        DispatchQueue.main.async { [weak self] in self?.presentMenuSized(alert, animated: true) }
     }
 
     private func beginTransfer() {
@@ -935,7 +970,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             self?.replaceSaves(next: next, undo: undo)
         })
         anchorPopover(alert)
-        DispatchQueue.main.async { [weak self] in self?.present(alert, animated: true) }
+        DispatchQueue.main.async { [weak self] in self?.presentMenuSized(alert, animated: true) }
     }
 
     private func replaceSaves(next: URL, undo: Bool) {
@@ -1017,7 +1052,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         anchorPopover(sheet)
-        present(sheet, animated: true)
+        presentMenuSized(sheet, animated: true)
     }
 
     /// Popovers anchor to START (or the menu button when the pad is hidden);
@@ -1050,7 +1085,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         vc.onEditPad = { [weak self] in
             self?.dismiss(animated: true) { self?.startPadEdit() }
         }
-        present(UINavigationController(rootViewController: vc), animated: true)
+        presentMenuSized(UINavigationController(rootViewController: vc), animated: true)
     }
 
     private func openSlots() {
@@ -1059,7 +1094,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         vc.onSelect = { [weak self] slot in self?.prefs.slot = slot }
         vc.onSave = { [weak self] slot in self?.saveState(slot: slot) }
         vc.onLoad = { [weak self] slot in self?.loadState(slot: slot) }
-        present(UINavigationController(rootViewController: vc), animated: true)
+        presentMenuSized(UINavigationController(rootViewController: vc), animated: true)
     }
 
 
@@ -1178,7 +1213,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         anchorPopover(sheet)
-        present(sheet, animated: true)
+        presentMenuSized(sheet, animated: true)
     }
 
     private func restartGame(saveFirst: Bool) {
@@ -1237,7 +1272,35 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         anchorPopover(sheet)
-        present(sheet, animated: true)
+        presentMenuSized(sheet, animated: true)
+    }
+
+    /// The game stopped on an error (Android 1.3.14 error page): closing
+    /// quits without saving, keeping the auto state for the next launch;
+    /// the skip item additionally makes that one launch start at the
+    /// title, for a resume state that fails the same way every time.
+    private func showErrorAlert(_ error: String) {
+        let alert = UIAlertController(
+            title: "오류",
+            message: "게임 실행이 중단되었습니다\n\(error)",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "닫기", style: .default) { [weak self] _ in
+            self?.quitApp(saveFirst: false)
+        })
+        if prefs.autoResume && FileManager.default.fileExists(atPath: autoURL.path) {
+            alert.addAction(UIAlertAction(
+                title: "다음 실행만 타이틀부터 시작하고 닫기", style: .default) { [weak self] _ in
+                guard let self else { return }
+                if self.prefs.skipNextResume() {
+                    self.quitApp(saveFirst: false)
+                } else {
+                    self.showOSD("이어하기 설정을 저장할 수 없습니다")
+                    self.showErrorAlert(error)
+                }
+            })
+        }
+        anchorPopover(alert)
+        presentMenuSized(alert, animated: true)
     }
 
     private func quitApp(saveFirst: Bool) {
@@ -1264,7 +1327,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                         message: "저장에 실패해 종료하지 않았습니다. 빈 공간을 확인하세요.",
                         preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "닫기", style: .default))
-                    self.present(alert, animated: true)
+                    self.presentMenuSized(alert, animated: true)
                 }
                 return
             }
@@ -1473,7 +1536,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         anchorPopover(sheet)
-        present(sheet, animated: true)
+        presentMenuSized(sheet, animated: true)
     }
 
     private func pickGameFolder() {
@@ -1504,7 +1567,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
         anchorPopover(sheet)
-        present(sheet, animated: true)
+        presentMenuSized(sheet, animated: true)
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -1668,7 +1731,13 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 self.stage("audio started")
                 if self.prefs.mouseMode { emu_mouse_enable(1) }
                 // Auto-resume: pick up where the last session left off.
-                let loadAuto = self.prefs.autoResume || self.forceLoadAuto
+                // The error screen's one-launch skip (1.3.14) is taken
+                // here whether or not it applies; a manual restart-with-
+                // save (forceLoadAuto) still takes precedence, as a
+                // pending manual load does on Android.
+                let skipResume = self.prefs.takeSkipResume()
+                let loadAuto = self.forceLoadAuto
+                    || (!skipResume && self.prefs.autoResume)
                 self.forceLoadAuto = false
                 if loadAuto && FileManager.default.fileExists(atPath: self.autoURL.path) {
                     let url = self.autoURL
@@ -1694,11 +1763,25 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             if emu_exited() != 0 {
                 text += " · 종료됨"
                 if !exitHandled {
-                    exitHandled = true
-                    // The game quit by itself: next launch starts fresh.
-                    if prefs.autoResume { try? FileManager.default.removeItem(at: autoURL) }
-                    if let e = emu_error(), e.pointee != 0 {
-                        showOSD("게임 실행이 중단되었습니다: \(String(cString: e))")
+                    // Wait for any open sheet to close: presenting the
+                    // error over it would drop the alert.
+                    let error = emu_error().flatMap {
+                        $0.pointee != 0 ? String(cString: $0) : nil
+                    }
+                    if error != nil && error != "shutdown"
+                        && presentedViewController != nil {
+                        // handled on a later tick
+                    } else if let error, error != "shutdown" {
+                        exitHandled = true
+                        // Stopped on an error (Android onExit error page):
+                        // the auto state is kept, so closing retries the
+                        // resume next launch — or the skip item starts at
+                        // the title once instead (1.3.14).
+                        showErrorAlert(error)
+                    } else {
+                        exitHandled = true
+                        // The game quit by itself: next launch starts fresh.
+                        if prefs.autoResume { try? FileManager.default.removeItem(at: autoURL) }
                     }
                 }
             }

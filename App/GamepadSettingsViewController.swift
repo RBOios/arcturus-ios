@@ -55,6 +55,7 @@ final class GamepadSettingsViewController: UIViewController {
         for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
 
         statusLabel.font = .preferredFont(forTextStyle: .subheadline)
+        statusLabel.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         statusLabel.textColor = .secondaryLabel
         statusLabel.numberOfLines = 2
         if capturing != nil {
@@ -105,6 +106,7 @@ final class GamepadSettingsViewController: UIViewController {
         let nameLabel = UILabel()
         nameLabel.text = name
         nameLabel.font = .preferredFont(forTextStyle: .body)
+        nameLabel.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         nameLabel.numberOfLines = 2
         let valueLabel = UILabel()
         valueLabel.text = value

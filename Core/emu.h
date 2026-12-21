@@ -36,14 +36,15 @@ extern int jr_on; void jr_note(u32 a, u32 n);
 #else
 #define JR(a, n) ((void)0)
 #endif
-/* the fault branch is never taken in a running game: keep it out of the hot path */
-static inline u8 rd8(u32 a) { if (__builtin_expect(a >= MEM_SIZE, 0)) { mem_fault(a, 0); return 0; } return M[a]; }
-static inline u16 rd16(u32 a) { if (__builtin_expect(a > MEM_SIZE - 2, 0)) { mem_fault(a, 0); return 0; } u16 v; memcpy(&v, M + a, 2); return v; }
-static inline u32 rd32(u32 a) { if (__builtin_expect(a > MEM_SIZE - 4, 0)) { mem_fault(a, 0); return 0; } u32 v; memcpy(&v, M + a, 4); return v; }
-static inline void wr8(u32 a, u8 v) { if (__builtin_expect(a >= MEM_SIZE, 0)) { mem_fault(a, 1); return; } JR(a, 1); M[a] = v; }
-static inline void wr16(u32 a, u16 v) { if (__builtin_expect(a > MEM_SIZE - 2, 0)) { mem_fault(a, 1); return; } JR(a, 2); memcpy(M + a, &v, 2); }
-static inline void wr32(u32 a, u32 v) { if (__builtin_expect(a > MEM_SIZE - 4, 0)) { mem_fault(a, 1); return; } JR(a, 4); memcpy(M + a, &v, 4); }
-static inline int gok(u32 a, u32 len) { return a >= 0x10000 && a < MEM_SIZE && len <= MEM_SIZE - a; }
+/* The first 64 KiB is inaccessible, including on interpreter fallback from the JIT.
+   the fault branch is never taken in a running game: keep it out of the hot path */
+static inline int gok(u32 a, u32 len) { return a >= TIB_ADDR && a < MEM_SIZE && len <= MEM_SIZE - a; }
+static inline u8 rd8(u32 a) { if (__builtin_expect(!gok(a, 1), 0)) { mem_fault(a, 0); return 0; } return M[a]; }
+static inline u16 rd16(u32 a) { if (__builtin_expect(!gok(a, 2), 0)) { mem_fault(a, 0); return 0; } u16 v; memcpy(&v, M + a, 2); return v; }
+static inline u32 rd32(u32 a) { if (__builtin_expect(!gok(a, 4), 0)) { mem_fault(a, 0); return 0; } u32 v; memcpy(&v, M + a, 4); return v; }
+static inline void wr8(u32 a, u8 v) { if (__builtin_expect(!gok(a, 1), 0)) { mem_fault(a, 1); return; } JR(a, 1); M[a] = v; }
+static inline void wr16(u32 a, u16 v) { if (__builtin_expect(!gok(a, 2), 0)) { mem_fault(a, 1); return; } JR(a, 2); memcpy(M + a, &v, 2); }
+static inline void wr32(u32 a, u32 v) { if (__builtin_expect(!gok(a, 4), 0)) { mem_fault(a, 1); return; } JR(a, 4); memcpy(M + a, &v, 4); }
 
 /* ---------------- CPU ---------------- */
 enum { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };

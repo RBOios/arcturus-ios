@@ -56,8 +56,10 @@ final class SlotViewController: UIViewController {
         let title = UILabel()
         title.text = "슬롯 \(slot)"
         title.font = .preferredFont(forTextStyle: .headline)
+        title.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         let detail = UILabel()
         detail.font = .preferredFont(forTextStyle: .subheadline)
+        detail.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         detail.textColor = .secondaryLabel
         let labels = UIStackView(arrangedSubviews: [title, detail])
         labels.axis = .vertical

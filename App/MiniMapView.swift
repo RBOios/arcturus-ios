@@ -27,11 +27,13 @@ final class MiniMapView: UIView {
         setNeedsDisplay()
     }
     /// Whether the party is on a field map right now (for opening the
-    /// full map / cycling the map button, Android minimapState() != null).
+    /// full map / cycling the map button, Android minimapState() != null, now
+    /// emu_view_minimap: the field of the frame on screen, so a field
+    /// transition never leaves the previous map up (Android 1.3.14)).
     func onField() -> Bool {
         guard coreRunning else { return false }
         var s: [Float] = [0, 0, 0, 0]
-        return emu_minimap_state(&s) != 0
+        return emu_view_minimap(&s) != 0
     }
     /// Set once the core is running; polling before emu_init would read
     /// guest memory that does not exist yet.
@@ -67,7 +69,7 @@ final class MiniMapView: UIView {
     private func poll() {
         guard coreRunning, !isHidden else { return }
         var s: [Float] = [0, 0, 0, 0]
-        let ok = emu_minimap_state(&s) != 0
+        let ok = emu_view_minimap(&s) != 0
         let was = on
         on = ok
         if on {

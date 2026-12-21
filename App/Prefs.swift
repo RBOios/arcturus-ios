@@ -70,6 +70,33 @@ final class Prefs {
     var leftStick: Bool { get { bool("leftStick", false) } set { ud.set(newValue, forKey: "leftStick") } }
     /// Save state automatically when backgrounded, resume from it on start.
     var autoResume: Bool { get { bool("autoResume", true) } set { ud.set(newValue, forKey: "autoResume") } }
+    /// Dialogue / menu text size (Android 1.3.14 textSize): an index into
+    /// TEXT_PERCENT under the Android keys. Out-of-range reads as 100%.
+    static let textPercent = [100, 115, 130, 150]
+    func textIndex(speech: Bool) -> Int {
+        let i = int(speech ? "speechSize" : "menuSize", 0)
+        return i >= 0 && i < Prefs.textPercent.count ? i : 0
+    }
+    func textSize(speech: Bool) -> Int { Prefs.textPercent[textIndex(speech: speech)] }
+    func setTextIndex(speech: Bool, _ i: Int) {
+        ud.set(i, forKey: speech ? "speechSize" : "menuSize")
+    }
+    /// One launch only (Android 1.3.14 skipNextResume): set from the error
+    /// screen so the next launch starts at the title instead of resuming
+    /// into the state that just failed. A manual state selection (the
+    /// restart-with-save path) still takes precedence. Both sides flush
+    /// synchronously (Android commit()): the app exits right after setting
+    /// it, and the flag must not survive being taken.
+    func skipNextResume() -> Bool {
+        ud.set(true, forKey: "skipNextResume")
+        return ud.synchronize()
+    }
+    func takeSkipResume() -> Bool {
+        guard ud.bool(forKey: "skipNextResume") else { return false }
+        ud.removeObject(forKey: "skipNextResume")
+        ud.synchronize()
+        return true
+    }
     /// The sticks move the mouse pointer everywhere (emu_mouse_enable).
     var mouseMode: Bool { get { bool("mouseMode", false) } set { ud.set(newValue, forKey: "mouseMode") } }
     /// Current quick save/load slot, 1...10.

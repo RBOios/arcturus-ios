@@ -87,6 +87,18 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
             items: ["자동", "가로 고정", "세로 고정"], selected: prefs.orientation) { [weak self] i, _ in
             self?.prefs.orientation = i; self?.changed()
         })
+        // Android 1.3.14 text sizes. The dialogue size goes to the core
+        // with the pad bounds (ViewController.refreshSpeechSize); the
+        // menu size rescales this sheet and the other menu sheets live
+        // through the content-size category (applyMenuTextSize there).
+        stack.addArrangedSubview(segmentedRow("대사 글씨 크기",
+            items: Prefs.textPercent.map { "\($0)%" }, selected: prefs.textIndex(speech: true)) { [weak self] i, _ in
+            self?.prefs.setTextIndex(speech: true, i); self?.changed()
+        })
+        stack.addArrangedSubview(segmentedRow("메뉴 글씨 크기",
+            items: Prefs.textPercent.map { "\($0)%" }, selected: prefs.textIndex(speech: false)) { [weak self] i, _ in
+            self?.prefs.setTextIndex(speech: false, i); self?.changed()
+        })
 
         // 게임
         stack.addArrangedSubview(header("게임"))
@@ -224,6 +236,7 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         let l = UILabel()
         l.text = text
         l.font = .preferredFont(forTextStyle: .headline)
+        l.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         return l
     }
 
@@ -231,6 +244,7 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         let l = UILabel()
         l.text = title
         l.font = .preferredFont(forTextStyle: .body)
+        l.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         l.numberOfLines = 2
         let s = UIStackView(arrangedSubviews: [l, control])
         s.axis = .vertical
@@ -253,6 +267,7 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         let l = UILabel()
         l.text = title
         l.font = .preferredFont(forTextStyle: .body)
+        l.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         let sw = UISwitch()
         sw.isOn = on
         sw.addAction(UIAction { [weak sw] _ in action(sw?.isOn ?? false) }, for: .valueChanged)
@@ -266,6 +281,7 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         let b = UIButton(type: .system)
         b.setTitle(title, for: .normal)
         b.titleLabel?.font = .preferredFont(forTextStyle: .body)
+        b.titleLabel?.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         b.titleLabel?.numberOfLines = 2
         b.contentHorizontalAlignment = .left
         b.addAction(UIAction { _ in action() }, for: .touchUpInside)
@@ -278,6 +294,7 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         let l = UILabel()
         l.text = title
         l.font = .preferredFont(forTextStyle: .body)
+        l.adjustsFontForContentSizeCategory = true  // 메뉴 글씨 크기 (1.3.14)
         let v = UILabel()
         v.text = "\(value)\(suffix)"
         v.font = .monospacedDigitSystemFont(ofSize: 16, weight: .regular)

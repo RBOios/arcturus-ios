@@ -12,6 +12,11 @@ int  emu_init(const char *game_path, const char *save_dir, const char *font_dir,
 void emu_start(void);
 int emu_game_file(const char *rel, uint8_t **out);     /* a file as the game sees it (its own saves too): size, -1 if missing; *out is malloc'ed */
 int  emu_story_text(void);
+/* Keep the field identity with the frame that the GL view actually acquired. */
+typedef struct { char name[64]; } FieldTag;
+void emu_capture_field(FieldTag *tag);
+int emu_minimap_for_frame(float *out, const FieldTag *tag);
+int emu_view_minimap(float *out);
 int emu_minimap_state(float *out);                    /* serial, x, z, yaw: 0 off the field */
 int emu_minimap_image(unsigned *pix, int cap);            /* ARGB, north up: returns w | h << 16 */
 void emu_set_talk_range(int level);                    /* NPC talking reach: 0 as made, 1 wide, 2 very wide */

@@ -192,7 +192,8 @@ int vfs_notfound_first(const char *rel) {
 extern u8 *route_script(const char *path, u32 *size);
 /* Do not shadow a newer publisher archive, file on disk, or a deleted override. */
 static u8 *fallback_script(const char *rel, u32 *size) {
-    if (strcmp(rel, "data/tynie_inter_first.scr") && strcmp(rel, "data/2_answers.scr")) return NULL;
+    if (strcmp(rel, "data/tynie_inter_first.scr") && strcmp(rel, "data/2_answers.scr") &&
+        strcmp(rel, "data/tra_training.ini") && strcmp(rel, "data/tra_training.scr")) return NULL;
     if (is_deleted(rel)) return NULL;
     for (int n = 21; n <= 99; n++) {
         char path[32]; snprintf(path, sizeof path, "data%d.pak", n);
@@ -214,9 +215,10 @@ int vfs_stat(const char *rel, u32 *size) {
     char full[1024]; snprintf(full, sizeof full, "%s%s%s", root_prefix, rel, *rel ? "/" : "");
     size_t l = strlen(full);
     for (int i = 0; i < nents; i++) if (!strncmp(ents[i].name, full, l)) return 2;
-    /* the two corrected scripts are not negative-cached: vfs_open retries the
+    /* the corrected scripts are not negative-cached: vfs_open retries the
        fallback, so vfs_stat must not report them missing from the cache */
-    if (strcmp(rel, "data/tynie_inter_first.scr") && strcmp(rel, "data/2_answers.scr")) neg_add(rel);
+    if (strcmp(rel, "data/tynie_inter_first.scr") && strcmp(rel, "data/2_answers.scr") &&
+        strcmp(rel, "data/tra_training.ini") && strcmp(rel, "data/tra_training.scr")) neg_add(rel);
     return 0;
 }
 

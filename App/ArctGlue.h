@@ -11,3 +11,15 @@ void ios_log_set_file(const char *path);   /* also append every line to this fil
    the UI passes its group with the setter, or takes the core's group from the getter. */
 void ios_gfx_set_sharegroup(void *sharegroup);   /* EAGLSharegroup* */
 void *ios_gfx_sharegroup(void);                  /* EAGLSharegroup*, never NULL */
+
+/* Dialogue text size (Android 1.3.14 Native.setSpeechSize): percent is
+   100/115/130/150; bounds holds count boxes of x0,y0,x1,y1 in game
+   coordinates (the visible pad controls over the picture), so the core
+   can keep enlarged dialogue clear of them. Declared here because the
+   core keeps it out of api.h (Android glue.c externs it the same way). */
+void gfx_speech_size(int percent, const int *bounds, int count);
+/* Minimap state of the frame actually on screen (serial, x, z, yaw;
+   0 off the field), so the map never shows the previous field during a
+   transition. api.h declares it too; the identical redeclaration keeps
+   Swift building whichever side lands first. */
+int emu_view_minimap(float *out);

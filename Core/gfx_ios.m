@@ -5,6 +5,9 @@
    textures in the sharegroup shared with the user interface, which samples them directly. */
 #include "gfx.h"
 #include "api.h"
+#include "speech.h"
+static int speech_count;
+static SpeechLetter letters[SPEECH_LIMIT];
 #include "ArctGlue.h"
 #include <stdlib.h>
 #include <pthread.h>
@@ -41,12 +44,21 @@ void *ios_gfx_sharegroup(void) {
 /* ---------------- targets ---------------- */
 static volatile int scale_req = 1;   /* Android default; Prefs overrides at start */ static int S; static GLuint fbo, ctex, dtex, sfbo, stex, tfbo, ttex;       /* sfbo: GWxGH for read back, tfbo: 640x480 for thumbnails */
 #define NSLOT 4
-typedef struct { GLuint tex, fbo; int w, h; GLsync fence; } Slot;   /* plain texture in the shared group; the UI samples it as-is.
+typedef struct { GLuint tex, fbo; int w, h; GLsync fence; FieldTag field; } Slot;   /* plain texture in the shared group; the UI samples it as-is.
    fence: signalled when the blit into the slot has finished on the GPU. The UI
    glWaitSyncs it before sampling (GPU-side wait, no CPU stall either side),
    which replaces the old glFinish() that blocked the emulation thread every
    flip until the whole frame was rendered. */
 static Slot slot[NSLOT]; static pthread_mutex_t smx = PTHREAD_MUTEX_INITIALIZER;
+static SpeechConfig reading;
+void gfx_speech_size(int percent, const int *bounds, int count) {
+    if (count < 0 || count > 32) return;
+    pthread_mutex_lock(&smx);
+    reading.percent = percent;
+    reading.count = count;
+    if (count) memcpy(reading.boxes, bounds, (size_t)count * sizeof reading.boxes[0]);
+    pthread_mutex_unlock(&smx);
+}
 static int latest = -1, held = -1, held_prev = -1; static u32 frame_no;
 static GLuint mktex(int w, int h, GLenum ifmt) { GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glTexStorage2D(GL_TEXTURE_2D, 1, ifmt, w, h); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); return t; }
 static void make_targets(void) {
@@ -120,7 +132,7 @@ static Tex tx[MAX_SURF + 1 + NIMG];      /* then: the glyphs of the menus, small
 static void flush(void);
 void gfx_tex_dirty(int i) { tx[i].dirty = 1; }
 void gfx_tex_free(int i) { Tex *t = &tx[i]; if (t->id) { if (t->used == serial) flush(); glDeleteTextures(1, &t->id); } memset(t, 0, sizeof *t); }
-void gfx_reset(void) { if (!up) return; flush(); for (int i = 0; i < MAX_SURF; i++) if (tx[i].id) { glDeleteTextures(1, &tx[i].id); memset(&tx[i], 0, sizeof tx[i]); } }
+void gfx_reset(void) { speech_count = 0; if (!up) return; flush(); for (int i = 0; i < MAX_SURF; i++) if (tx[i].id) { glDeleteTextures(1, &tx[i].id); memset(&tx[i], 0, sizeof tx[i]); } }
 static void tex_ready(int i) {
     Tex *t = &tx[i]; if (t->id && !t->dirty) { t->used = serial; return; }
     if (t->used == serial) flush();
@@ -213,7 +225,7 @@ void gfx_image(const u32 *rgba, int w, int h, int x, int y) {      /* at most 64
     gfx_draw(&s, q, 6);
 }
 /* a letter of one of the game's four alpha fonts, 18 rows, stored column by column */
-void gfx_glyph(int font, u32 idx, const u8 *a, int cols, int x, int y, int skip, u32 color) {
+static void letter(int font, u32 idx, const u8 *a, int cols, float x, float y, int skip, u32 color, float scale) {
     static u16 map[4][8192]; static int used; if (!gfx_ready() || idx >= 8192 || cols <= 0 || skip >= 18) return; if (cols > 18) cols = 18; if (skip < 0) skip = 0;
     Tex *t = &tx[MAX_SURF]; if (!t->id) { glGenTextures(1, &t->id); glBindTexture(GL_TEXTURE_2D, t->id); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1024, 1024); t->w = t->h = 1024; }
     u32 k = map[font][idx];
@@ -225,8 +237,41 @@ void gfx_glyph(int font, u32 idx, const u8 *a, int cols, int x, int y, int skip,
     k--; float u = (float)(k % 56 * 18), v = (float)(k / 56 * 18);
     static GState s; s.tex = GLYPHS; s.blend = 1; s.sblend = 5; s.dblend = 6; s.magf = s.minf = 1; s.addru = s.addrv = 3; s.cop = 4; s.carg1 = 2; s.aop = 2; s.aarg1 = 2; s.texalpha = 1;
     GVert q[6]; static const u8 c[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
-    for (int i = 0; i < 6; i++) { float cx = c[i][0] ? (float)cols : 0, cy = c[i][1] ? 18.0f : (float)skip; memset(&q[i], 0, 32); q[i].x = (float)x + cx; q[i].y = (float)y + cy; q[i].rhw = 1; q[i].diff = 0xff000000u | color; q[i].u = (u + cx) / 1024; q[i].v = (v + cy) / 1024; }
+    for (int i = 0; i < 6; i++) { float cx = c[i][0] ? (float)cols : 0, cy = c[i][1] ? 18.0f : (float)skip; memset(&q[i], 0, 32); q[i].x = x + cx * scale; q[i].y = y + cy * scale; q[i].rhw = 1; q[i].diff = 0xff000000u | color; q[i].u = (u + cx) / 1024; q[i].v = (v + cy) / 1024; }
     gfx_draw(&s, q, 6);
+}
+
+void gfx_glyph(int font, u32 idx, const u8 *a, int cols, int x, int y, int skip, u32 color) {
+    letter(font, idx, a, cols, x, y, skip, color, 1.f);
+    /* Only text with the dialogue clipping origin. Exclude menus, HUD and un-clipped labels. */
+    if (skip && skip < 18 && y >= GH - 134 && y <= GH - 18 && skip == GH - 117 - y &&
+        x >= 0 && x < GW && idx < 8192 && cols > 0 && cols <= 18 && speech_count <= SPEECH_LIMIT) {
+        if (speech_count < SPEECH_LIMIT)
+            letters[speech_count] = (SpeechLetter){font, cols, x, y, skip, idx, color, a};
+        speech_count++;
+    }
+}
+
+static void present_speech(GLuint output, int n) {
+    if (!n || n > SPEECH_LIMIT || !emu_story_text()) return;
+    pthread_mutex_lock(&smx);
+    SpeechConfig config = reading;
+    pthread_mutex_unlock(&smx);
+    SpeechPoint pos[SPEECH_LIMIT];
+    int top, percent = speech_fit(letters, n, pos, GW, GH, &config, &top);
+    if (!percent) return;
+    /* Composite only onto the copy going to the UI. Keep DirectDraw reads unchanged. */
+    GLuint original = fbo;
+    fbo = output;
+    gfx_clear(1,0,.40f,.30f,.14f,1,0,top,GW,GH);
+    gfx_clear(1,0,.99f,.95f,.78f,1,0,top+2,GW,GH);
+    for (int i = 0; i < n; i++) {
+        SpeechLetter *g = &letters[i];
+        letter(g->font,g->idx,g->alpha,g->cols,pos[i].x,pos[i].y,g->skip,g->color,percent / 100.f);
+    }
+    flush();
+    fbo = original;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 }
 
 /* ---------------- presentation ---------------- */
@@ -239,6 +284,8 @@ int emu_get_frame(uint32_t *out, int *seq) {       /* test harness: any thread *
 }
 void gfx_service(void) { if (snap_req && up) { snap_req = 0; gfx_snapshot(snap_pix); __sync_synchronize(); snap_done++; } }
 void gfx_flip(void) {
+    int speech = speech_count;
+    speech_count = 0;
     if (!gfx_ready()) return; flush(); int w = GW * S, h = GH * S, k; static u64 pub; u64 tn = host_us(); fps_n++; if (tn - fps_t > 1000000) { fps_v = fps_n * 1e6 / (double)(tn - fps_t); fps_n = 0; fps_t = tn; }
     if (emu_speed > 1.01 && tn - pub < 12000) { gfx_service(); return; } pub = tn;
     pthread_mutex_lock(&smx);
@@ -246,12 +293,14 @@ void gfx_flip(void) {
     pthread_mutex_unlock(&smx);
     Slot *s = &slot[k]; if (!slot_size(s, w, h)) return;
     glDisable(GL_SCISSOR_TEST); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo); glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    present_speech(s->fbo, speech);
     /* Publish without waiting for the GPU: the slot is never the one the UI
        holds (or held last), and the fence orders the UI's sampling after
        this blit. Only if fences are unavailable do we fall back to finishing. */
     if (s->fence) glDeleteSync(s->fence);
     s->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (s->fence) glFlush(); else glFinish();
+    emu_capture_field(&s->field);
     pthread_mutex_lock(&smx); latest = k; frame_no++;
     pthread_mutex_unlock(&smx);
     gfx_service(); if (scale_req != S) make_targets();
@@ -277,6 +326,13 @@ int gfx_vblank_wait(void) {        /* microseconds (real time) left until the ne
 static u32 seen_frame;
 void emu_view_reset(void) {   /* the UI context was lost; slot textures belong to the core context, only drop the hold */
     pthread_mutex_lock(&smx); held = held_prev = -1; seen_frame = 0; pthread_mutex_unlock(&smx);
+}
+int emu_view_minimap(float *out) {
+    FieldTag field = {0};
+    pthread_mutex_lock(&smx);
+    if (held >= 0) field = slot[held].field;
+    pthread_mutex_unlock(&smx);
+    return field.name[0] && emu_minimap_for_frame(out, &field);
 }
 int emu_view_frame(int *w, int *h, int *is_new) {
     view_tick();

@@ -169,6 +169,32 @@ final class VPadView: UIView {
         }
         return edge
     }
+    /// The visible controls in game coordinates, including custom
+    /// placements (Android 1.3.14 VPad.readingBounds): one x0,y0,x1,y1
+    /// box per control overlapping the picture, handed to the core with
+    /// the dialogue text size so enlarged text stays clear of the pad.
+    /// Empty while the pad is hidden. On the first-run screen only A/B
+    /// are visible, so only they are reported.
+    func readingBounds(picture: CGRect, gameW: Int, gameH: Int) -> [Int32] {
+        if isHidden || bounds.isEmpty { return [] }
+        var boxes: [Int32] = []
+        for i in 0..<VPadView.n {
+            if hid[i] { continue }
+            if firstRunMode && i != 1 && i != 2 { continue }
+            let p = i >= VPadView.firstPill && i < VPadView.stick ? pill[i] : nil
+            let y = p?.minY ?? cy[i] - rad[i]
+            let bottom = p?.maxY ?? cy[i] + rad[i]
+            let x = p?.minX ?? cx[i] - rad[i]
+            let end = p?.maxX ?? cx[i] + rad[i]
+            if bottom <= picture.minY || y >= picture.maxY ||
+                end <= picture.minX || x >= picture.maxX { continue }
+            boxes.append(Int32(((x - picture.minX) * CGFloat(gameW) / picture.width).rounded(.down)))
+            boxes.append(Int32(((y - picture.minY) * CGFloat(gameH) / picture.height).rounded(.down)))
+            boxes.append(Int32(((end - picture.minX) * CGFloat(gameW) / picture.width).rounded(.up)))
+            boxes.append(Int32(((bottom - picture.minY) * CGFloat(gameH) / picture.height).rounded(.up)))
+        }
+        return boxes
+    }
     /// The bottom of the shoulder row at the top of a wide screen (0 on an
     /// upright one): things drawn up there go below it.
     func topRowBottom() -> CGFloat {
@@ -238,7 +264,14 @@ final class VPadView: UIView {
         let base = upright ? min(w * 0.17, 78) : min(h * 0.2, 78)
         // A large pad still fits the screen (Android 1.3.2 cap).
         dpR = min(base * scale, upright ? min(w * 0.21, h * 0.15) : min(h * 0.205, w * 0.15))
-        let m = max(min(w, h) * 0.04, 12), br = dpR * 0.37, off = dpR * 0.68
+        let m = max(min(w, h) * 0.04, 12)
+        // On a wide screen the d-pad and right-stick circles need 1.72r
+        // between centres; their separation here is w - 3m - 3.9r, so a
+        // large pad on a narrow screen shrinks instead of overlapping
+        // (Android 1.3.14; the fold-mode twin of this cap has no iOS
+        // counterpart).
+        if !upright { dpR = min(dpR, max(1, (w - 3 * m) / 5.63)) }
+        let br = dpR * 0.37, off = dpR * 0.68
         stR = dpR * 0.72
         // Upright arrangement follows the Android reference video: the
         // clusters sit at the bottom corners with the right stick between
@@ -462,24 +495,28 @@ final class VPadView: UIView {
             return best
         }
         // The drawn button wins over the enlarged hit area of a nearby
-        // stick or direction pad (Android 1.3.2).
+        // stick or direction pad (Android 1.3.2, tightened in 1.3.14:
+        // visible circles resolve before the extra touch margins, so a
+        // large pad's right stick no longer steals touches on the Y
+        // button's edge, nor the d-pad the face buttons').
         for i in VPadView.firstPill..<VPadView.stick where !hid[i] && pill[i].contains(CGPoint(x: x, y: y)) {
             return i
         }
-        if !hid[0] {
-            let dx = x - cx[0], dy = y - cy[0]
-            if dx * dx + dy * dy <= rad[0] * rad[0] * 1.3 * 1.3 { return 0 }
-        }
-        if !hid[VPadView.stick] {
-            let sx = x - cx[VPadView.stick], sy = y - cy[VPadView.stick]
-            if sx * sx + sy * sy <= rad[VPadView.stick] * rad[VPadView.stick] * 1.35 * 1.35 {
-                return VPadView.stick
-            }
+        let dx = x - cx[0], dy = y - cy[0], d2 = dx * dx + dy * dy
+        let sx = x - cx[VPadView.stick], sy = y - cy[VPadView.stick], s2 = sx * sx + sy * sy
+        if !hid[0] && d2 <= rad[0] * rad[0] { return 0 }
+        if !hid[VPadView.stick] && s2 <= rad[VPadView.stick] * rad[VPadView.stick] {
+            return VPadView.stick
         }
         var best = -1, bd = CGFloat.greatestFiniteMagnitude
         for i in 1..<VPadView.firstPill where !hid[i] {
             let ex = x - cx[i], ey = y - cy[i], d = ex * ex + ey * ey, r = rad[i] * 1.3
             if d <= r * r && d < bd { bd = d; best = i }
+        }
+        if best >= 0 && bd <= rad[best] * rad[best] { return best }
+        if !hid[0] && d2 <= rad[0] * rad[0] * 1.3 * 1.3 { return 0 }
+        if !hid[VPadView.stick] && s2 <= rad[VPadView.stick] * rad[VPadView.stick] * 1.35 * 1.35 {
+            return VPadView.stick
         }
         if best >= 0 { return best }
         let pad: CGFloat = 8
@@ -649,43 +686,13 @@ final class VPadView: UIView {
     private static let text = UIColor(red: 1, green: 0xE9 / 255, blue: 0x86 / 255, alpha: 0xE0 / 255)
     private static let textOn = UIColor(red: 0x12 / 255, green: 0x02 / 255, blue: 0x02 / 255, alpha: 1)
 
-    /* Dialogue fade (Android 1.3.4): while story text is up on a wide
-       screen, the part of the pad over the text panel (the picture's
-       lower 28%) is drawn at 26/255 so the dialogue stays readable.
-       Touch geometry is unchanged. */
-    private var dialogue = CGRect.zero
-    private var storyText = false
-    func setPicture(_ r: CGRect) {
-        dialogue = CGRect(x: r.minX, y: r.minY + 0.72 * r.height,
-                          width: r.width, height: 0.28 * r.height)
-        if storyText { setNeedsDisplay() }
-    }
-    func setStoryText(_ active: Bool) {
-        if storyText != active {
-            storyText = active
-            setNeedsDisplay()
-        }
-    }
-
+    // Every visible control is drawn once at the selected opacity, even
+    // over the dialogue panel on a wide screen (Android 1.3.14 removed
+    // the 1.3.4 dialogue fade; enlarged dialogue now keeps clear of the
+    // pad through readingBounds instead).
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        if storyText && !editing && !firstRunMode && !upright && !dialogue.isEmpty {
-            ctx.saveGState()
-            ctx.addRect(bounds)
-            ctx.addRect(dialogue)
-            ctx.clip(using: .evenOdd)
-            drawControls(ctx)
-            ctx.restoreGState()
-            ctx.saveGState()
-            ctx.clip(to: dialogue)
-            ctx.setAlpha(26 / 255)
-            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-            drawControls(ctx)
-            ctx.endTransparencyLayer()
-            ctx.restoreGState()
-        } else {
-            drawControls(ctx)
-        }
+        drawControls(ctx)
     }
     private func drawControls(_ ctx: CGContext) {
         if editing {

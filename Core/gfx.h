@@ -28,6 +28,7 @@ void gfx_read565(u16 *dst, int pitch);                          /* current back 
 void gfx_write565(const u16 *now, const u16 *before, int pitch);       /* put changed pixels back */
 void gfx_write_rect(const u16 *now, int pitch, int x0, int y0, int x1, int y1);
 void gfx_glyph(int font, u32 idx, const u8 *alpha, int cols, int x, int y, int skip, u32 rgb);
+void gfx_speech_size(int percent, const int *bounds, int count);   /* any thread; dialogue text enlargement (speech.h): percent 100 = off, 115/130/150 = enlarged (values <=100 or >150 disable); bounds = count (0..32) obstacle boxes of 4 ints {left, top, right, bottom} in game coordinates (GW x GH, top-left origin) that enlarged dialogue must flow around, e.g. virtual-pad controls overlapping the picture; NULL when count is 0 */
 void gfx_image(const u32 *rgba, int w, int h, int x, int y);
 void gfx_snapshot(u32 *rgba);                                   /* last shown frame */
 
