@@ -44,19 +44,29 @@ void *ios_gfx_sharegroup(void) {
 /* ---------------- targets ---------------- */
 static volatile int scale_req = 1;   /* Android default; Prefs overrides at start */ static int S; static GLuint fbo, ctex, dtex, sfbo, stex, tfbo, ttex;       /* sfbo: GWxGH for read back, tfbo: 640x480 for thumbnails */
 #define NSLOT 4
-typedef struct { GLuint tex, fbo; int w, h; GLsync fence; FieldTag field; } Slot;   /* plain texture in the shared group; the UI samples it as-is.
+typedef struct { GLuint tex, fbo; int w, h; int speech_gen; GLsync fence; FieldTag field; } Slot;   /* plain texture in the shared group; the UI samples it as-is.
+   speech_gen: speech config generation the dialogue in this slot was
+   redrawn with, 0 = not redrawn (original frame, or no dialogue).
    fence: signalled when the blit into the slot has finished on the GPU. The UI
    glWaitSyncs it before sampling (GPU-side wait, no CPU stall either side),
    which replaces the old glFinish() that blocked the emulation thread every
    flip until the whole frame was rendered. */
 static Slot slot[NSLOT]; static pthread_mutex_t smx = PTHREAD_MUTEX_INITIALIZER;
 static SpeechConfig reading;
+static int speech_generation;   /* bumped when count/boxes change, never 0 once bumped; percent alone does not bump it (1.3.28) */
 void gfx_speech_size(int percent, const int *bounds, int count) {
     if (count < 0 || count > 32) return;
     pthread_mutex_lock(&smx);
-    reading.percent = percent;
-    reading.count = count;
-    if (count) memcpy(reading.boxes, bounds, (size_t)count * sizeof reading.boxes[0]);
+    if (count == reading.count &&
+        (!count || !memcmp(reading.boxes, bounds, (size_t)count * sizeof reading.boxes[0]))) {
+        reading.percent = percent;
+    } else {
+        reading.percent = percent;
+        reading.count = count;
+        if (count) memcpy(reading.boxes, bounds, (size_t)count * sizeof reading.boxes[0]);
+        speech_generation = speech_generation == 2147483647 ? 1 : speech_generation + 1;
+        if (!speech_generation) speech_generation = 1;   /* 0 stays reserved for "not redrawn" */
+    }
     pthread_mutex_unlock(&smx);
 }
 static int latest = -1, held = -1, held_prev = -1; static u32 frame_no;
@@ -252,14 +262,20 @@ void gfx_glyph(int font, u32 idx, const u8 *a, int cols, int x, int y, int skip,
     }
 }
 
-static void present_speech(GLuint output, int n) {
-    if (!n || n > SPEECH_LIMIT || !emu_story_text()) return;
+/* Redraw the dialogue into the slot copy; returns the speech generation
+   used, or 0 when the original frame is left untouched. At 100% that is
+   the common case: redraw only when a letter overlaps a control box
+   (1.3.28 "버튼을 피해 다시 그리기"); no boxes means the original box. */
+static int present_speech(GLuint output, int n) {
+    if (!n || n > SPEECH_LIMIT || !emu_story_text()) return 0;
     pthread_mutex_lock(&smx);
     SpeechConfig config = reading;
+    int generation = speech_generation;
     pthread_mutex_unlock(&smx);
+    if (config.percent == 100 && !speech_overlaps(letters, n, &config)) return 0;
     SpeechPoint pos[SPEECH_LIMIT];
     int top, percent = speech_fit(letters, n, pos, GW, GH, &config, &top);
-    if (!percent) return;
+    if (!percent) return 0;
     /* Composite only onto the copy going to the UI. Keep DirectDraw reads unchanged. */
     GLuint original = fbo;
     fbo = output;
@@ -272,6 +288,7 @@ static void present_speech(GLuint output, int n) {
     flush();
     fbo = original;
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    return generation;
 }
 
 /* ---------------- presentation ---------------- */
@@ -293,7 +310,8 @@ void gfx_flip(void) {
     pthread_mutex_unlock(&smx);
     Slot *s = &slot[k]; if (!slot_size(s, w, h)) return;
     glDisable(GL_SCISSOR_TEST); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->fbo); glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    present_speech(s->fbo, speech);
+    s->speech_gen = 0;
+    s->speech_gen = present_speech(s->fbo, speech);
     /* Publish without waiting for the GPU: the slot is never the one the UI
        holds (or held last), and the fence orders the UI's sampling after
        this blit. Only if fences are unavailable do we fall back to finishing. */
@@ -337,8 +355,15 @@ int emu_view_minimap(float *out) {
 int emu_view_frame(int *w, int *h, int *is_new) {
     view_tick();
     pthread_mutex_lock(&smx); if (latest < 0) { pthread_mutex_unlock(&smx); return 0; }
-    if (held != latest) { held_prev = held; held = latest; } *is_new = seen_frame != frame_no; seen_frame = frame_no;
-    Slot *s = &slot[held]; *w = s->w; *h = s->h; GLuint t = s->tex; GLsync fence = s->fence; s->fence = NULL; pthread_mutex_unlock(&smx);
+    if (held != latest) { held_prev = held; held = latest; }
+    Slot *s = &slot[held];
+    /* 1.3.28 bitmask: 1 frame changed, 2 dialogue drawn with a stale
+       speech generation, 4 staff_roll credits. */
+    *is_new = (seen_frame != frame_no ? 1 : 0)
+            | (s->speech_gen && s->speech_gen != speech_generation ? 2 : 0)
+            | (s->field.flag ? 4 : 0);
+    seen_frame = frame_no;
+    *w = s->w; *h = s->h; GLuint t = s->tex; GLsync fence = s->fence; s->fence = NULL; pthread_mutex_unlock(&smx);
     /* Called with the UI context current: make its GPU wait for the blit
        that filled this slot, instead of the emulation thread waiting. */
     if (fence) { glWaitSync(fence, 0, GL_TIMEOUT_IGNORED); glDeleteSync(fence); }

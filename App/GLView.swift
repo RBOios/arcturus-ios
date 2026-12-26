@@ -263,7 +263,10 @@ final class GLView: UIView {
         let tex = emu_view_frame(&fw, &fh, &isNew)
         let r = pictureRect()
         let drawable = CGSize(width: CGFloat(drawableW), height: CGFloat(drawableH))
-        if isNew == 0 && GLuint(tex) == presentedTex && r == presentedRect &&
+        // isNew is a bitmask (1.3.28): only bit0 means a new frame.
+        // Bit1 (stale dialogue generation) and bit2 (staff_roll) can be
+        // set on the frame already shown and must not force a re-blit.
+        if (isNew & 1) == 0 && GLuint(tex) == presentedTex && r == presentedRect &&
             drawable == presentedDrawable && linearFilter == presentedFilter {
             return   // same frame already on screen; nothing to blit or present
         }

@@ -10,6 +10,7 @@
 #include "emu.h"
 #include "api.h"
 #include "state.h"
+#include "vfs.h"
 #include <string.h>
 
 /* where a point of the 640x480 layout is drawn on the game's screen */
@@ -71,20 +72,32 @@ static void apply(void) {
 }
 static void on_load(void) { apply(); }
 
-/* "마지막 장소로" on the game over menu goes back to the save slot last saved or loaded in the game ([LAST]); with none
-   (someone who only used the app's saves) it does nothing. Then it takes the newest save file in the game, and with no
-   such file the app is asked to load its own newest save. */
+/* "마지막 장소로" on the game over menu goes back to the save last saved or loaded in the game ([LAST], a row of
+   save/index.sav: a row count, then 100-byte rows whose +0x5c is the save number); with none (someone who only
+   used the app's saves) it does nothing. On entering the menu the newest save file in the game is taken instead,
+   and with no such file the app is asked to load its own newest save. */
 #define LAST 0x930178u
 volatile int uifix_request;
-static int newest_game_save(void) {
-    extern int vfs_stat(const char *rel, u32 *size); extern s64 host_mtime(const char *);
+static int newest_index_row(void) {
+    extern s64 host_mtime(const char *);
+    VFile *v = vfs_open("save/index.sav"); if (!v) return -1;
+    u32 size = vfs_size(v), count = 0;
+    if (size < 4 || vfs_read(v, 0, &count, 4) != 4 || count > 10000) { vfs_close(v); return -1; }
+    s32 cur = (s32)rd32(LAST);
     int best = -1; s64 bt = -2;
-    for (int n = 0; n < 100; n++) {
-        char rel[64], hp[1400]; snprintf(rel, sizeof rel, "save/%d.sav", n);
-        if (vfs_stat(rel, NULL) <= 0) continue;
-        snprintf(hp, sizeof hp, "%s/files/%s", cfg.save_dir, rel); s64 t = host_mtime(hp);
-        if (t > bt) { bt = t; best = n; }
+    for (u32 row = 0; row < count; row++) {
+        u32 off = 4 + row * 100, no = 0;
+        if (off + 100 > size) break;
+        if ((s32)row == cur) continue;
+        if (vfs_read(v, off + 0x5c, &no, 4) != 4 || no > 999999999u) continue;
+        char rel[64], hp[1400]; u32 sz = 0;
+        snprintf(rel, sizeof rel, "save/%u.sav", no);
+        if (vfs_stat(rel, &sz) != 1 || !sz) continue;
+        snprintf(hp, sizeof hp, "%s/files/%s", cfg.save_dir, rel);
+        s64 t = host_mtime(hp);
+        if (t > bt) { bt = t; best = (int)row; }
     }
+    vfs_close(v);
     return best;
 }
 void uifix_tick(void) {
@@ -92,8 +105,12 @@ void uifix_tick(void) {
     int over = over_menu();
     if (!over) { was_over = looked = 0; prev = -1; return; }
     if (!was_over) { was_over = 1; looked = 0; prev = -1; }
+    if (!looked) {
+        looked = 1;
+        int row = newest_index_row();
+        if (row >= 0 && row != (s32)rd32(LAST)) { wr32(LAST, (u32)row); emu_log("uifix: last place row %d", row); }
+    }
     if ((s32)rd32(LAST) != -1) return;
-    if (!looked) { looked = 1; int n = newest_game_save(); if (n >= 0) { wr32(LAST, (u32)n); emu_log("uifix: last place = save %d", n); return; } }
     u32 m = rd32(rd32(0x6A4758) + 0xb54); if (!m) return;
     int ch = (s32)rd32(m + 0x65c);
     if (ch == 0 && prev != 0) { uifix_request = 1; emu_log("uifix: no last place, asking the app"); }

@@ -428,23 +428,29 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         startupHint.isHidden = true
     }
 
-    /// Dialogue text size + pad bounds to the core (Android 1.3.14
+    /// Dialogue text size + pad bounds to the core (Android
     /// refreshPicture -> Native.setSpeechSize): the percent and the
     /// visible controls as x0,y0,x1,y1 boxes in game coordinates, so
-    /// enlarged dialogue keeps clear of the pad instead of the pad
-    /// fading over it. Called on every layout (picture or pad moved,
-    /// rotated, custom placement) and from applySettings (percent, pad
-    /// size/visibility changed), like Android's layout listeners plus
-    /// the settings adjust. Unconditional on `started`, as on Android:
-    /// the core just stores it until dialogue is drawn.
+    /// dialogue keeps clear of the pad instead of the pad fading over
+    /// it. 1.3.28: at 100% the boxes are sent only when the 대사창
+    /// setting asks for redraw-avoiding-buttons; with the original-box
+    /// setting an empty bounds keeps the game's own dialogue box. Above
+    /// 100% the boxes always go. Called on every layout (picture or pad
+    /// moved, rotated, custom placement) and from applySettings
+    /// (percent, pad size/visibility changed), like Android's layout
+    /// listeners plus the settings adjust. Unconditional on `started`,
+    /// as on Android: the core just stores it until dialogue is drawn.
     private func refreshSpeechSize() {
         let pic = glView.pictureRect()
         guard pic.width > 0, pic.height > 0 else { return }
-        let bounds = vpad.readingBounds(picture: pic, gameW: gameW, gameH: gameH)
+        let percent = prefs.textSize(speech: true)
+        let bounds = percent <= 100 && !prefs.speechAvoid
+            ? [Int32]()
+            : vpad.readingBounds(picture: pic, gameW: gameW, gameH: gameH)
         // A non-nil pointer even with no boxes (pad hidden), like the
         // fixed stack array in Android's glue.
         var boxes = bounds.isEmpty ? [Int32(0)] : bounds
-        gfx_speech_size(Int32(prefs.textSize(speech: true)), &boxes,
+        gfx_speech_size(Int32(percent), &boxes,
                         Int32(bounds.count / 4))
     }
 
@@ -1011,6 +1017,18 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         sheet.addAction(UIAlertAction(title: "전체 지도", style: .default) { [weak self] _ in
             self?.openFullMap()
         })
+        // 1.3.28 끼임 탈출, right after 전체 지도. The status is read
+        // once as the menu is built and carried into the confirm sheet,
+        // as on Android; off a field the item is disabled.
+        let unstuck = started ? Int(emu_unstuck_status()) : 0
+        let unstuckAction = UIAlertAction(
+            title: unstuck <= 0 ? "끼임 탈출 (필드에서만)"
+                : unstuck == 2 ? "끼임 탈출 (갇힘 감지)" : "끼임 탈출",
+            style: .default) { [weak self] _ in
+            self?.confirmUnstuck(status: unstuck)
+        }
+        unstuckAction.isEnabled = unstuck > 0
+        sheet.addAction(unstuckAction)
         sheet.addAction(UIAlertAction(title: "빠른 저장 (슬롯 \(prefs.slot))", style: .default) { [weak self] _ in
             self?.saveState(slot: self?.prefs.slot ?? 1)
         })
@@ -1031,6 +1049,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         })
         sheet.addAction(UIAlertAction(title: prefs.minimap ? "미니맵 끄기" : "미니맵 켜기", style: .default) { [weak self] _ in
             self?.setMinimap(!(self?.prefs.minimap ?? true))
+        })
+        sheet.addAction(UIAlertAction(
+            title: prefs.cheatsOn ? "치트 (사용 중)" : "치트",
+            style: .default) { [weak self] _ in
+            self?.openCheats()
         })
         sheet.addAction(UIAlertAction(title: "설정", style: .default) { [weak self] _ in
             self?.openSettings()
@@ -1069,6 +1092,38 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
         anchorPopover(vc)
         present(vc, animated: true)
+    }
+
+    private func openCheats() {
+        let vc = CheatViewController(style: .insetGrouped)
+        vc.started = started
+        presentMenuSized(UINavigationController(rootViewController: vc), animated: true)
+    }
+
+    /// 1.3.28 끼임 탈출 confirm (Android UnstuckPage): the move is the
+    /// preferred action only when stuck was detected; otherwise 취소
+    /// is the default, so a stray tap cannot teleport the party.
+    private func confirmUnstuck(status: Int) {
+        let alert = UIAlertController(
+            title: "끼임 탈출",
+            message: (status == 2
+                ? "이동할 수 없는 구역에 갇혀 있습니다."
+                : "벽이나 지형에 끼였을 때 가까운 안전한 길로 옮깁니다.")
+                + "\n현재 지도의 가까운 입구 근처 길로 이동할까요?",
+            preferredStyle: .alert)
+        let move = UIAlertAction(title: "안전한 길로 이동", style: .default) { [weak self] _ in
+            let r = emu_request_unstuck()
+            self?.showOSD(r > 0 ? "가까운 안전한 길로 이동했습니다"
+                                : "지금은 이동할 수 없습니다")
+        }
+        let cancel = UIAlertAction(title: "취소", style: .cancel)
+        alert.addAction(move)
+        alert.addAction(cancel)
+        if status == 2 { alert.preferredAction = move }
+        anchorPopover(alert)
+        DispatchQueue.main.async { [weak self] in
+            self?.presentMenuSized(alert, animated: true)
+        }
     }
 
     private func openSettings() {
@@ -1689,6 +1744,10 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             self.stage("emu_set_game_size \(res.0)x\(res.1), talk \(self.prefs.talkRange)")
             emu_set_game_size(Int32(res.0), Int32(res.1))
             emu_set_talk_range(Int32(self.prefs.talkRange))
+            // Stored cheats go in before init, as on Android
+            // (startWhenFocused: setGameSize/setTalkRange, applyCheats,
+            // then init); cheat_init applies them to the fresh game.
+            self.prefs.applyCheats()
             var err = [CChar](repeating: 0, count: 512)
             self.stage("ios_emu_init...")
             let ok = ios_emu_init(path, saveDir, &err, 512)

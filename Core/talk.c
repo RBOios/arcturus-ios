@@ -36,7 +36,7 @@ static int ours(void) {
     return 1;
 }
 static void wrd(u32 a, double v) { u64 b; memcpy(&b, &v, 8); wr32(a, (u32)b); wr32(a + 4, (u32)(b >> 32)); }
-static void apply(void) {
+static void apply_range(void) {
     dirty = 0;
     if (!ours()) { static int said; if (!said++) emu_log("talk: game code not as expected, range left alone"); return; }
     int l = level < 0 || level > 2 ? 1 : level;
@@ -54,24 +54,50 @@ static float fl(u32 a) { u32 v = rd32(a); float f; memcpy(&f, &v, 4); return f; 
 /* Would the game's "examine / talk" key reach a villager who has something to say? Same test as 0x47C5AF: a point
    reach ahead of the leader (by its facing), |dx|+|dz| and |dy| under the limits; only people with a talk script count,
    so the party following the leader never does. The game's objects are in a std::list at ctx+0x18 (node: next, prev, obj). */
-int talk_near(void) {
-    u32 fr = rd32(0x6A4758); if (!fr) return 0; u32 ctx = rd32(fr + 8); if (!ctx) return 0; u32 pl = rd32(ctx + 0x30); if (!pl) return 0;
+static u32 find_target(u32 ctx, u32 pl) {
+    if (!gok(ctx, 0x34) || !gok(pl, 0x18)) return 0;
     int l = level < 0 || level > 2 ? 1 : level;
     double a = fl(pl + 0x14) * 3.14159265358979 / 180, R = LV[l].npc_reach;
     float px = fl(pl + 4), py = fl(pl + 8), pz = fl(pl + 0xC);
-    float qx[2] = { (float)(px + sin(a) * R), (float)(px + cos(a) * R) }, qz[2] = { (float)(pz - cos(a) * R), (float)(pz - sin(a) * R) };
-    u32 head = rd32(ctx + 0x18 + 4); if (!head) return 0;
-    int n = 0;
-    for (u32 nd = rd32(head); nd && nd != head && n < 4000; nd = rd32(nd), n++) {
-        u32 o = rd32(nd + 8); if (!o || o == pl || rd32(o) != 0x630670 || (int)rd32(o + 0x140) == -1) continue;
+    float qx = (float)(px + sin(a) * R), qz = (float)(pz - cos(a) * R);
+    u32 head = rd32(ctx + 0x18 + 4); if (!head || !gok(head, 12)) return 0;
+    u32 best = 0; float best_score = 1e30f; int n = 0;
+    for (u32 nd = rd32(head); nd && nd != head && n < 0xF9F && gok(nd, 12); nd = rd32(nd), n++) {
+        u32 o = rd32(nd + 8); if (!o || o == pl || !gok(o, 0x144) || rd32(o) != 0x630670 || (int)rd32(o + 0x140) == -1) continue;
         float ox = fl(o + 4), oy = fl(o + 8), oz = fl(o + 0xC);
-        if (fabsf(py - oy) >= LV[l].dy) continue;
-        for (int k = 0; k < 2; k++) if ((int)fabsf(qx[k] - ox) + (int)fabsf(qz[k] - oz) < LV[l].sum) return 1;
+        if ((int)fabsf(py - oy) >= LV[l].dy) continue;
+        if ((int)fabsf(qx - ox) + (int)fabsf(qz - oz) >= LV[l].sum) continue;
+        float dx = ox - qx, dz = oz - qz, score = dx * dx + dz * dz;
+        if (score < best_score) { best_score = score; best = o; }
     }
-    return 0;
+    return best;
 }
-static void on_load(void) { dirty = 1; apply(); }
-void talk_init(void) { state_on_load(on_load); dirty = 1; apply(); }
+int talk_near(void) {
+    u32 fr = rd32(0x6A4758); if (!fr || !gok(fr, 12)) return 0; u32 ctx = rd32(fr + 8); if (!ctx) return 0; u32 pl = rd32(ctx + 0x30); if (!pl) return 0;
+    return find_target(ctx, pl) != 0;
+}
+static void talk_person(void) {
+    if (level == 0) { hle_continue(0x47C5AF); return; }
+    u32 obj = find_target(C.r[ECX], ARG(0));
+    if (obj) hle_ret(obj); else hle_continue(0x47C5AF);
+}
+static void talk_other(void) { hle_continue(0x47C6D9); }
+static void hook_call(u32 site, u32 expected, const char *name) {
+    u32 thunk = hle_lookup("arcexe", name);
+    if (!thunk || !gok(site, 5) || rd8(site) != 0xE8) { emu_log("talk: %s: game code not as expected, left alone", name); return; }
+    u32 target = site + 5 + rd32(site + 1);
+    if (target == thunk) return;
+    if (target != expected && !(target >= THUNK_BASE && target < THUNK_BASE + MAX_THUNKS * 4)) {
+        emu_log("talk: %s: game code not as expected, left alone", name); return;
+    }
+    wr32(site + 1, thunk - site - 5); jit_flush();
+}
+static void apply_all(void) {
+    apply_range();
+    hook_call(0x5AA57F, 0x47C5AF, "talk_person");
+    hook_call(0x5AA5FE, 0x47C6D9, "talk_other");
+}
+void talk_init(void) { hle_register("arcexe", "talk_person", 1, talk_person); hle_register("arcexe", "talk_other", 1, talk_other); state_on_load(apply_all); dirty = 1; apply_all(); }
 /* the CPU loop calls this between runs, when no translated code is executing */
-void talk_service(void) { if (dirty) apply(); }
-void emu_set_talk_range(int l) { level = l < 0 ? 0 : l > 2 ? 2 : l; dirty = 1; }
+void talk_service(void) { if (dirty) apply_range(); }
+void emu_set_talk_range(int l) { level = l; dirty = 1; }

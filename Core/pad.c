@@ -12,7 +12,16 @@ extern volatile u32 game_loop; extern const char *game_frame(int *mode); extern 
 /* the game draws its 640x480 windows blown up to the screen's height and centred: spots are given for 640x480 (uifix.c) */
 extern int ui_x(int x), ui_y(int y), ui_x640(int x), ui_y640(int y);
 static volatile u32 btn, latch; static volatile float ax[4]; static volatile float ptr_speed = 400;
-void emu_pad_button(int f, int down) { if (f < 0 || f >= PAD_COUNT) return; if (down) { __atomic_or_fetch(&latch, 1u << f, __ATOMIC_SEQ_CST); __atomic_or_fetch(&btn, 1u << f, __ATOMIC_SEQ_CST); } else __atomic_and_fetch(&btn, ~(1u << f), __ATOMIC_SEQ_CST); }
+/* the latch only rises on the button's own rising edge: pressing a button that is already down
+   (or a repeat of it) does not latch a second press */
+void emu_pad_button(int f, int down) {
+    if (f < 0 || f > 19) return;
+    u32 bit = 1u << f;
+    if (down) {
+        if (!(__atomic_load_n(&btn, __ATOMIC_SEQ_CST) & bit)) __atomic_or_fetch(&latch, bit, __ATOMIC_SEQ_CST);
+        __atomic_or_fetch(&btn, bit, __ATOMIC_SEQ_CST);
+    } else __atomic_and_fetch(&btn, ~bit, __ATOMIC_SEQ_CST);
+}
 void emu_pad_sticks(float lx, float ly, float rx, float ry) { ax[0] = lx; ax[1] = ly; ax[2] = rx; ax[3] = ry; }
 void emu_pad_release(void) { btn = latch = 0; ax[0] = ax[1] = ax[2] = ax[3] = 0; }
 void emu_pad_speed(float px_per_s) { ptr_speed = px_per_s; }
@@ -31,7 +40,8 @@ static int ctl(int i) { u32 p = rd32(0x9306C0); if (p < 1 || p > 6) p = 1; retur
 
 static u8 sent[256]; static int sent_l, sent_r, ok_mode, ok_vk, no_mode, no_vk, x_mode, seq; static u64 seq_t, last_us; static float fx, fy, ramp; static u32 prev;
 static int cx_, cy_;
-static void on_load(void) { memset(sent, 0, sizeof sent); sent_l = sent_r = 0; ok_mode = no_mode = x_mode = seq = 0; prev = btn; }
+static int screen_now, screen_prev;
+static void on_load(void) { memset(sent, 0, sizeof sent); sent_l = sent_r = 0; ok_mode = no_mode = x_mode = seq = 0; latch = 0; prev = btn; }
 void pad_init(void) { on_load(); prev = 0; state_on_load(on_load); }
 /* world map: the arrows jump from one place that can be visited to the next */
 extern u32 game_loop_bp;
@@ -56,6 +66,9 @@ static int map_jump(int dx, int dy, int only_if_free) {
     if (sx > 1280 - w) sx = 1280 - w; if (sy > 1024 - h) sy = 1024 - h; if (sx < 0) sx = 0; if (sy < 0) sy = 0;
     wr32(t + 0x38, (u32)sx); wr32(t + 0x3C, (u32)sy); user_input_push(1, x - sx, y - sy); return 1;
 }
+/* the tick the world map is first entered uses its own jump in v1.3.28; what it does differently
+   is not known, so for now it is the same jump (approximation) */
+static int map_jump_first(int dx, int dy, int only_if_free) { return map_jump(dx, dy, only_if_free); }
 /* choice of the scenario on the map of the continent: the arrows jump between the two regions on offer */
 static int scen_jump(int dx, int dy, int only_if_free) {
     static const u8 at[3][2] = { { 33, 63 }, { 65, 60 }, { 67, 33 } };
@@ -78,12 +91,18 @@ static void click_at(int x, int y) { cx_ = ui_x(x); cy_ = ui_y(y); seq = 1; seq_
 /* called once per game frame, before the input events are handled */
 void pad_tick(void) {
     static const u8 fkeys[][2] = { { PAD_ESC, 0x1B }, { PAD_F1, 0x70 }, { PAD_F2, 0x71 }, { PAD_F3, 0x72 }, { PAD_F4, 0x73 }, { PAD_F5, 0x74 }, { PAD_SPACE, 0x20 } };
-    u32 b = btn | __atomic_exchange_n(&latch, 0, __ATOMIC_SEQ_CST), edge = b & ~prev; prev = b; u8 want[256] = { 0 }; int wl = 0, wr = 0, s = screen();
+    /* a fresh latch on a button that was already down last tick waits one tick, so a quick
+       re-press is not merged into the press before it */
+    u32 taken = __atomic_exchange_n(&latch, 0, __ATOMIC_SEQ_CST), deferred = prev & taken;
+    if (deferred) __atomic_or_fetch(&latch, deferred, __ATOMIC_SEQ_CST);
+    int s = screen(); screen_prev = screen_now; screen_now = s;
+    u32 b = (btn | taken) & ~deferred, edge = b & ~prev; prev = b; u8 want[256] = { 0 }; int wl = 0, wr = 0;
     #define B(f) (b >> (f) & 1)
     u64 now = host_us(); float dt = last_us ? (float)(now - last_us) / 1e6f : 0; if (dt > 0.05f) dt = 0.05f; last_us = now;
     float lx = ax[0], ly = ax[1], rx = ax[2], ry = ax[3], vx = 0, vy = 0; int mouse = mouse_enabled(), ptr = s >= S_WINDOW && s != S_AREAMAP;
     /* confirm and cancel keep the meaning they had when they were pressed, so that a press never spills over into the next screen */
-    int fm = -1; if (s == S_WINDOW) game_frame(&fm); int (*jump)(int, int, int) = s == S_WORLDMAP ? map_jump : fm == 9 ? scen_jump : fm == 10 ? over_jump : NULL;
+    int fm = -1; if (s == S_WINDOW) game_frame(&fm);
+    int (*jump)(int, int, int) = s == S_WORLDMAP ? (screen_prev != S_WORLDMAP ? map_jump_first : map_jump) : fm == 9 ? scen_jump : fm == 10 ? over_jump : NULL;
     if (edge >> PAD_OK & 1 && jump && jump(0, 0, 1)) ok_mode = 4;            /* first onto a place, then choose it */
     /* in the field the first key jumps and the second one examines / talks: confirm talks when someone is in reach */
     else if (edge >> PAD_OK & 1) { extern int talk_near(void); ok_mode = ptr ? 2 : 1; ok_vk = s == S_FIELD && !ptr && talk_near() ? ctl(1) : ctl(0); }

@@ -23,6 +23,9 @@ u8 *mm_pak_load(const char *name, u32 *size);
 int mm_pak_list(const char *suffix, char names[][64], int max);
 int mm_rsw_pos(const u8 *rw, u32 rn, const char *name, int len, float *x, float *z);
 int mm_reached(float x, float z);
+u8 *mm_room(float x, float z);
+int mm_in_room(const u8 *buf, int flag, float x, float z);
+int mm_on_model(const u8 *rw, u32 rn, const char *name, int len);
 
 /* ---- the game's variables ---- */
 #define VAR_HEAD 0x91C810u
@@ -186,8 +189,10 @@ static void load_scripts(void) {
             const char *cc = memmem(l, len, "::", 2);
             if (cc) { int k = (int)(cc - l); if (k > 47) k = 47; memcpy(sec, l, k); sec[k] = 0; in = 1; }
             else if (is_cmd(l, "macro")) { char mn[48]; macro_name(l, mn, sizeof mn); load_macro(mn); }
-            else if (in && (is_cmd(l, "moveto") || is_cmd(l, "callmap") || is_cmd(l, "addworldmappoint"))) {
-                char to[48] = ""; int wm = l[0] == 'a' || l[0] == 'A'; const char *nl = l + (wm ? 16 : l[0] == 'm' || l[0] == 'M' ? 6 : 7); while (*nl == ' ' || *nl == '\t') nl++;
+            else if (in && (is_cmd(l, "moveto") || is_cmd(l, "callmap") || is_cmd(l, "warpparty") || is_cmd(l, "addworldmappoint"))) {
+                char to[48] = ""; int wm = l[0] == 'a' || l[0] == 'A';
+                const char *nl = l + (wm ? 16 : l[0] == 'm' || l[0] == 'M' ? 6 : l[0] == 'w' || l[0] == 'W' ? 9 : 7);
+                while (*nl == ' ' || *nl == '\t') nl++;
                 if (*nl > ' ' || *nl < 0) if (sscanf(nl, "%47s", to) == 1 && (!wm || world_map(to, to, sizeof to))) {
                     resolve_map(to, sizeof to);
                     if (strcmp(to, s->map)) { if (nlinks % 256 == 0) { Link *nl = realloc(links, (nlinks + 256) * sizeof *links); if (!nl) break; links = nl; } Link *k = &links[nlinks++]; snprintf(k->from, 48, "%s", s->map); snprintf(k->to, 48, "%s", to); snprintf(k->trig, 48, "%s", sec); k->world = wm; k->at = !wm && sscanf(nl, "%*s %d %d", &k->x, &k->z) == 2; }
@@ -345,6 +350,8 @@ static void scan(const char *text, int want_sets, ev_fn fn, void *ud) {
         else if (c0 == 's' || c0 == 'i') {
             Set s; if (parse_set(line, len, &s)) { if (on) { sum.sets++; sum.news += changes(&s); } if (want_sets && !over) { ev.set = &s; fn(&ev, ud); } }
         } else if (c0 == 'a' && on && is_cmd(line, "addworldmappoint")) { const char *p = line + 16; while (*p == ' ' || *p == '\t') p++; ev.point = p; fn(&ev, ud); }
+        /* hide/show/warp/warpparty/moveto/callmap move or hide the section's person; they are
+           weighed where the person is placed (section_check), not as scenes or sets here */
     }
     if (kind) end_section(&sum, cur, kind, talk, fn, ud);
 }
@@ -406,31 +413,182 @@ typedef struct {
     Hit best, side;            /* the scene to go to; a lesser one on the party's own map */
     int only_needs, from, to; float near; Hit step;
 } Seek;
-static int place(const Seek *s, const Ev *e, float *x, float *z) { return e->kind == 2 && s->rw && mm_rsw_pos(s->rw, s->rn, e->sec, (int)strlen(e->sec), x, z); }
+/* a section left over from the game's making: its name ends in the test word */
+static int is_test_sec(const char *sec) {
+    size_t n = strlen(sec);
+    return n >= 6 && !memcmp(sec + n - 6, "\xc5\xd7\xbd\xba\xc6\xae", 6);
+}
+/* What a talk section does to its person (approximation of the original's section check):
+   hidden by "hide" and not shown again, or warped to a place of its own. Nonzero: not there. */
+static int section_check(const char *text, const Ev *e, float *wx, float *wz, int *has_warp) {
+    *has_warp = 0;
+    int hidden = 0, in = 0; size_t secl = strlen(e->sec);
+    for (const char *l = text; l && *l; ) {
+        const char *en = strchr(l, '\n'); int len = en ? (int)(en - l) : (int)strlen(l);
+        const char *t = l; while (len && (*t == ' ' || *t == '\t')) { t++; len--; }
+        char line[256]; if (len > 255) len = 255; memcpy(line, t, len); line[len] = 0;
+        const char *cc = line[0] == '/' ? NULL : strstr(line, "::");
+        if (cc) in = (size_t)(cc - line) == secl && !memcmp(line, e->sec, secl);
+        else if (in) {
+            if (is_cmd(line, "hide")) hidden = 1;
+            else if (is_cmd(line, "show")) hidden = 0;
+            else if (is_cmd(line, "warp") || is_cmd(line, "warpparty")) {
+                const char *p = line + (is_cmd(line, "warpparty") ? 9 : 4); int a, b;
+                if (sscanf(p, "%d %d", &a, &b) == 2 || sscanf(p, "%*s %d %d", &a, &b) == 2) { *wx = (float)a; *wz = (float)b; *has_warp = 1; }
+            }
+        }
+        l = en ? en + 1 : NULL;
+    }
+    return hidden;
+}
+static int place(const Seek *s, const Ev *e, float *x, float *z) {
+    if (e->kind != 2 || !s->rw || !mm_rsw_pos(s->rw, s->rn, e->sec, (int)strlen(e->sec), x, z)) return 0;
+    if (e->talk && s->at == 0 && qs[0] >= 0) {
+        float wx, wz; int has_warp;
+        if (section_check(scr[qs[0]].text, e, &wx, &wz, &has_warp)) return 0;
+        if (has_warp) { *x = wx; *z = wz; }
+    }
+    return 1;
+}
+/* on another map: is the scene's place really there? Told by the map's world file, remembered. */
+static struct { char map[48], sec[48]; int val; } placed_cache[512];
+static int nplaced;
+static int placed_elsewhere(const Seek *s, const Ev *e) {
+    if (s->at == 0) return 1;
+    if (e->kind != 2) return 0;
+    for (int i = 0; i < nplaced; i++)
+        if (!strcmp(placed_cache[i].map, q[s->at]) && !strcmp(placed_cache[i].sec, e->sec)) return placed_cache[i].val;
+    float wx, wz; int has_warp;
+    int val = 1;                                   /* no world file: take it as placed */
+    if (section_check(scr[qs[s->at]].text, e, &wx, &wz, &has_warp)) val = 0;
+    else {
+        char p[80]; snprintf(p, sizeof p, "data/%s.rsw", q[s->at]);
+        u32 n = 0; u8 *w = mm_pak_load(p, &n);
+        if (w) { float x, z; val = mm_rsw_pos(w, n, e->sec, (int)strlen(e->sec), &x, &z); free(w); }
+    }
+    if (nplaced < 512) {
+        snprintf(placed_cache[nplaced].map, 48, "%s", q[s->at]);
+        snprintf(placed_cache[nplaced].sec, 48, "%s", e->sec);
+        placed_cache[nplaced++].val = val;
+    }
+    return val;
+}
 static void set_hit(Hit *h, const Seek *s, const Ev *e, int rank, int placed, float x, float z) { h->map = s->at; h->rank = rank; h->talk = e->talk; snprintf(h->sec, sizeof h->sec, "%s", e->kind == 1 ? "" : e->sec); h->placed = placed; h->x = x; h->z = z; }
 /* scenes: 5 of this chapter, with something of the story done that it asks for; 4 this chapter's, only "not played yet"; 3 an
    earlier chapter's; 1 of no chapter (or of one still to come). The way: the points of the world map */
 static void seek_scene(const Ev *e, void *ud) {
-    Seek *s = ud; if (e->set || !e->on || strstr(e->sec, "\xc5\xd7\xbd\xba\xc6\xae")) return;
+    Seek *s = ud; if (e->set || !e->on || is_test_sec(e->sec)) return;
     if (e->point) { char to[48]; if (world_map(e->point, to, sizeof to)) visit(to, s->at); return; }
     int rank = e->main == s->now ? e->met ? 5 : 4 : e->main && e->main < s->now ? 3 : 1; float x = 0, z = 0; int pl = 0;
     if (s->at == 0) {                                    /* here: only what stands at a place; entering is done */
         if (!(pl = place(s, e, &x, &z))) return;
         if (rank == 1 && !s->side.rank) set_hit(&s->side, s, e, 1, 1, x, z);
-    }
+    } else if (e->kind == 2 && !placed_elsewhere(s, e)) return;
     if (rank > s->best.rank) set_hit(&s->best, s, e, rank, pl, x, z);
 }
 static void seek_needs(const Ev *e, void *ud) { Seek *s = ud; if (e->main == s->now && !e->set && !e->on) add_failing(e, 1); }
+static int seek_pass2;                 /* the second pass: gated steps may add their needs */
 static void seek_step(const Ev *e, void *ud) {
-    Seek *s = ud; if (!e->set || strstr(e->sec, "\xc5\xd7\xbd\xba\xc6\xae")) return;      /* "테스트": left over from its making */
+    Seek *s = ud; if (!e->set || is_test_sec(e->sec)) return;
     for (int i = s->from; i < s->to; i++) if (!strcmp(need[i].var, e->set->var)) {
         int k = 1, a = var(e->set->var, (int)strlen(e->set->var), &k), v = e->set->inc ? a + e->set->n : e->set->n;
         if (v <= a || a >= need[i].upto || (!e->set->inc && v > need[i].upto)) return;
-        if (!e->on) { add_failing(e, 0); return; }
+        /* one "inc" that leaps far past what is missing is some other occasion, not this step */
+        if (e->set->inc && e->set->n > 20 * (need[i].upto - a)) return;
+        if (!e->on) {
+            int gated = 0;
+            for (int d = 0; d < e->depth; d++) if (!e->fr[d].act) gated = 1;
+            if (gated && !seek_pass2) return;      /* first pass: leave it out altogether */
+            add_failing(e, 0); return;
+        }
         float x = 0, z = 0; int pl = s->at == 0 && place(s, e, &x, &z); if (s->at == 0 && !pl) return;
         float d = (x - s->px) * (x - s->px) + (z - s->pz) * (z - s->pz);
         if (!s->step.rank || (s->at == 0 && s->step.map == 0 && d < s->near)) { set_hit(&s->step, s, e, 2, pl, x, z); s->near = d; }
         return;
+    }
+}
+
+/* Steps the story is known to take next, hard-coded in v1.3.28 (the table as it lies in the
+   Android library): when the gate holds and the variable is still short, whoever raises it is
+   the step. A gate beginning with @ is a map name the party must be on (by its beginning). */
+typedef struct { int chapter; const char *gate; int gate_min; const char *need_var; int upto, flag; } KnownStep;
+static const KnownStep known_table[] = {
+    {4, "\xc0\xce\xb6\xbc\xb1\xe2\xb3\xa1", 4, "\xc0\xce\xb6\xbc\xb1\xe2\xb3\xa1", 5, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "1\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "2\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "3\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "4\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "5\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "6\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "7\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "8\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "9\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "10\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "11\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6\xc0\xfc\xbf\xf8\xb0\xa1\xb5\xbf", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xb9\xe6\xc1\xd6" "12\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", 1, 0},
+    {4, "\xb9\xe6\xc1\xd6\xc0\xcc\xb7\xfa", 1, "\xc1\xbe\xc0\xe5\xb9\xe6\xc1\xd6\xbc\xae\xc6\xc7\xc7\xd8\xb5\xb6", 1, 0},
+    {2, "2\xc0\xe5\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5\xb6\xf3\xc5\xa9\xb8\xae\xb0\xf8\xb7\xab\xbc\xba\xb0\xf8", 1, "2\xc0\xe5\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5\xb6\xf3\xc5\xa9\xb8\xae\xb0\xf8\xb7\xab\xbc\xba\xb0\xf8", 2, 0},
+    {3, "3\xba\xce\xc4\xdc\xbd\xba\xbf\xa1\xbc\xad\xc5\xd9\xc1\xf6\xb8\xa6\xb8\xb8\xb3\xad\xb4\xd9", 1, "3\xba\xce\xc4\xdc\xbd\xba\xbf\xa1\xbc\xad\xc5\xd9\xc1\xf6\xb8\xa6\xb8\xb8\xb3\xad\xb4\xd9", 2, 0},
+    {3, "3\xba\xce\xc4\xdc\xbd\xba\xbf\xa1\xbc\xad\xc5\xd9\xc1\xf6\xb8\xa6\xb8\xb8\xb3\xad\xb4\xd9", 2, "3\xba\xce\xc4\xdc\xbd\xba\xbf\xa1\xbc\xad\xc5\xd9\xc1\xf6\xb8\xa6\xb8\xb8\xb3\xad\xb4\xd9", 3, 0},
+    {3, "3\xba\xce\xc4\xdc\xbd\xba\xbf\xa1\xbc\xad\xc5\xd9\xc1\xf6\xb8\xa6\xb8\xb8\xb3\xad\xb4\xd9", 4, "3\xba\xce\xc4\xdc\xbd\xba\xbf\xa1\xbc\xad\xc5\xd9\xc1\xf6\xb8\xa6\xb8\xb8\xb3\xad\xb4\xd9", 5, 0},
+    {3, "\xc4\xb3\xb7\xb5\xb1\xd8\xb6\xf4\xbf\xd5\xbb\xfd", 1, "3\xc0\xe5\xbf\xa5\xc6\xe6\xc0\xfa\xb3\xaa\xc5\xb8\xb3\xaa\xb4\xd9", 1, 0},
+    {1, "@grandeur_residence_b1", 0, "\xb1\xd7\xb6\xfb\xb5\xa5\xbf\xb5\xb0\xa8\xc0\xcc\xba\xa5\xc6\xae", 6, 0},
+    {1, "@ship", 0, "\xb0\xc5\xc1\xf6\xc0\xcf\xbb\xfd", 2, 0},
+    {1, "\xb8\xb8\xb3\xe2\xc7\xca\xc3\xa3\xbe\xc6\xc1\xd6\xb1\xe2", 1, "\xb0\xc5\xc1\xf6\xc0\xcf\xbb\xfd", 3, 0},
+    {1, "@ship", 0, "\xb8\xb6\xb8\xae\xbe\xc6\xb8\xa6\xb3\xbb\xb3\xf6\xb6\xf3", 100, 0},
+    {1, "\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5\xb6\xb0\xb3\xaa\xb4\xc2\xc0\xcc\xba\xa5\xc6\xae", 1, "\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5\xb6\xb0\xb3\xaa\xb4\xc2\xc0\xcc\xba\xa5\xc6\xae", 3, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "scenariosizz", 1, 0},
+    {1, "1-13-2", 2, "1-13-2", 3, 0},
+    {1, "1-33-5", 2, "\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9" "1-10-2", 1, 0},
+    {1, "1-33-5", 2, "nig1-10-1", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-14-1", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-16-1", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-16-7", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-16-7", 2, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "\xb9\xdf\xc4\xcb\xbd\xba\xb9\xdf\xb5\xe5\xc3\xb3\xb3\xe0\xb1\xb8\xc7\xcf\xb1\xe2", 4, 1},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "\xbc\xbf\xb8\xb0\xb0\xfa\xc0\xcc\xba\xa5\xc6\xae\xc0\xd3", 2, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-1", 2, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-3", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-4", 1, 1},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-5", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-7", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-8", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-9", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-10", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-11", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-12", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-13", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-19-14", 2, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-20-4", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-20-1", 3, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "1-20-1", 4, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "\xbb\xe7\xb5\xa5\xc5\xac\xb8\xae\xbe\xee", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "\xb8\xb6\xb8\xae\xbe\xc6\xc4\xda\xb0\xf1\xbe\xc6\xbc\xad\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5\xc0\xe1\xb8\xf8\xc0\xe1", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "\xc7\xcf\xbd\xc9\xb4\xd1\xc0\xda\xb8\xb8\xb3\xb2", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "\xb1\xd7\xb6\xfb\xb5\xa5\xbf\xb5\xb0\xa8\xc0\xcc\xba\xa5\xc6\xae", 1, 0},
+    {1, "\xbc\xf7\xbc\xd2\xbf\xa1\xbc\xad\xc0\xe1\xc0\xcc\xbe\xc8\xbf\xc2\xb4\xd9", 4, "\xb1\xd7\xb6\xfb\xb5\xa5\xc0\xcc\xba\xa5\xc6\xae\xc5\xac\xb8\xae\xbe\xee", 1, 0},
+    {1, "1-3-5-1", 1, "\xbe\xcb\xb9\xd9\xbd\xc2\xb6\xf4", 1, 0},
+};
+static int known_flag;                 /* the running row's flag; its use is not known */
+static void known_steps(Seek *s, const char *cur) {
+    if (s->step.rank) return;
+    for (unsigned i = 0; i < sizeof known_table / sizeof *known_table; i++) {
+        const KnownStep *r = &known_table[i]; int k = 1;
+        if (r->chapter != s->now) continue;
+        if (r->gate[0] == '@') { if (strncmp(cur, r->gate + 1, strlen(r->gate + 1))) continue; }
+        else if (var(r->gate, (int)strlen(r->gate), &k) < r->gate_min) continue;
+        if (var(r->need_var, (int)strlen(r->need_var), &k) >= r->upto) continue;
+        nneed = 0; add_need(r->need_var, (int)strlen(r->need_var), r->upto);
+        known_flag = r->flag;
+        s->from = 0;
+        for (int round = 0; round < 8 && s->from < nneed && !s->step.rank; round++) {
+            s->to = nneed;
+            for (s->at = 0; s->at < qt; s->at++) scan(scr[qs[s->at]].text, 1, seek_step, s);
+            s->from = s->to;
+        }
+        known_flag = 0; (void)known_flag;
+        return;                        /* the first row that fits is the step */
     }
 }
 
@@ -439,15 +597,164 @@ static float side_x, side_z; static int side_on;
 /* the way out of this map to another, from many doors the right one: the one that comes out nearest to the goal (an inside
    map holds all the houses of a town, each with a door of its own), or else the one nearest to the party */
 static int way_out(const char *from, const char *to, const u8 *rw, u32 rn, float px, float pz, const char *sec, float *qx, float *qz, char *name, int nn) {
-    float gx = 0, gz = 0, best = 0; int aim = 0, found = 0;
-    if (sec && sec[0] && strcmp(from, to)) { char p[80]; snprintf(p, sizeof p, "data/%s.rsw", to); u32 n = 0; u8 *w = mm_pak_load(p, &n); if (w) { aim = mm_rsw_pos(w, n, sec, (int)strlen(sec), &gx, &gz); free(w); } }
+    float gx = 0, gz = 0, best = 0; int aim = 0, found = 0, penalty_off = 0;
+    /* aiming by where one comes out only tells houses of an inside map apart */
+    if (sec && sec[0] && strcmp(from, to) && strstr(to, "_inter") && !strstr(from, "_inter")) {
+        char p[80]; snprintf(p, sizeof p, "data/%s.rsw", to); u32 n = 0; u8 *w = mm_pak_load(p, &n);
+        if (w) { aim = mm_rsw_pos(w, n, sec, (int)strlen(sec), &gx, &gz); free(w); }
+    }
+    if (aim) {                         /* a reachable door with a known way out lifts the penalty below */
+        for (int k = 0; k < nlinks && !penalty_off; k++) {
+            Link *l = &links[k]; float x, z;
+            if (strcmp(l->from, from) || strcmp(l->to, to) || !l->at || !mm_rsw_pos(rw, rn, l->trig, (int)strlen(l->trig), &x, &z)) continue;
+            penalty_off = mm_in_room(NULL, 1, x, z);
+        }
+    }
     for (int k = 0; k < nlinks; k++) {
         Link *l = &links[k]; float x, z; if (strcmp(l->from, from) || (to[0] && strcmp(l->to, to)) || !mm_rsw_pos(rw, rn, l->trig, (int)strlen(l->trig), &x, &z)) continue;
-        float ax = aim && l->at ? l->x - gx : x - px, az = aim && l->at ? l->z - gz : z - pz, d = ax * ax + az * az + (aim && !l->at ? 1e8f : 0);
-        if (!mm_reached(x, z)) d += 1e9f;
+        float ax = aim && l->at ? l->x - gx : x - px, az = aim && l->at ? l->z - gz : z - pz;
+        float d = ax * ax + az * az + (!l->at ? 1e8f : 0);
+        if (!mm_in_room(NULL, 1, x, z))
+            d += penalty_off && mm_on_model(rw, rn, l->trig, (int)strlen(l->trig)) ? 22500.0f : 1e9f;
         if (!found || d < best) { found = 1; best = d; *qx = x; *qz = z; snprintf(name, nn, "%s", l->trig); }
     }
     return found;
+}
+/* The doors of this map, chained by their rooms: from a door the party can reach, through the room
+   it comes out in, to further doors, until a room holds the goal. The first door of the chain is
+   the one to mark. (The original chains the minimap's own links; these are the quest's, an
+   approximation.) */
+typedef struct { Link *l; float x, z; } Door;
+static int collect_doors(const char *from, const u8 *rw, u32 rn, Door *doors, int max) {
+    int n = 0;
+    for (int k = 0; k < nlinks && n < max; k++) {
+        Link *l = &links[k];
+        if (strcmp(l->from, from) || !l->at) continue;
+        if (!mm_rsw_pos(rw, rn, l->trig, (int)strlen(l->trig), &doors[n].x, &doors[n].z)) continue;
+        doors[n++].l = l;
+    }
+    return n;
+}
+static int door_chain(const char *from, const u8 *rw, u32 rn, float px, float pz, float tx, float tz, float *qx, float *qz, char *name, int nn) {
+    (void)px; (void)pz;
+    if (mm_in_room(NULL, 1, tx, tz)) return 0;       /* already reachable */
+    Door doors[64]; int n = collect_doors(from, rw, rn, doors, 64);
+    int seen_door[64] = { 0 }, first[64], queue[64], qh = 0, qt = 0;
+    for (int i = 0; i < n; i++)
+        if (mm_in_room(NULL, 1, doors[i].x, doors[i].z)) { seen_door[i] = 1; first[i] = i; queue[qt++] = i; }
+    while (qh < qt) {
+        int i = queue[qh++];
+        u8 *mask = mm_room((float)doors[i].l->x, (float)doors[i].l->z);
+        if (!mask) continue;
+        if (mm_in_room(mask, 1, tx, tz)) {
+            int f = first[i];
+            *qx = doors[f].x; *qz = doors[f].z; snprintf(name, nn, "%s", doors[f].l->trig);
+            free(mask); return 1;
+        }
+        for (int j = 0; j < n; j++)
+            if (!seen_door[j] && mm_in_room(mask, 1, doors[j].x, doors[j].z)) { seen_door[j] = 1; first[j] = first[i]; queue[qt++] = j; }
+        free(mask);
+    }
+    return 0;
+}
+/* a door whose far room holds the goal, though its trigger is not in that room: the nearest such */
+static int nearest_door_fallback(const char *from, const u8 *rw, u32 rn, float px, float pz, float tx, float tz, float *qx, float *qz, char *name, int nn) {
+    Door doors[64]; int n = collect_doors(from, rw, rn, doors, 64), found = 0;
+    float best = 0;
+    for (int i = 0; i < n; i++) {
+        u8 *mask = mm_room((float)doors[i].l->x, (float)doors[i].l->z);
+        if (!mask) continue;
+        int ok = mm_in_room(mask, 1, tx, tz) && !mm_in_room(mask, 1, doors[i].x, doors[i].z);
+        free(mask);
+        if (!ok) continue;
+        float d = (doors[i].x - px) * (doors[i].x - px) + (doors[i].z - pz) * (doors[i].z - pz);
+        if (!found || d < best) { found = 1; best = d; *qx = doors[i].x; *qz = doors[i].z; snprintf(name, nn, "%s", doors[i].l->trig); }
+    }
+    return found;
+}
+static int var_named(const char *n) { int k = 1; return var(n, (int)strlen(n), &k); }
+static int visited_index(const char *map) { for (int i = 0; i < qt; i++) if (!strcmp(q[i], map)) return i; return -1; }
+/* Two places the general search does not lead to (v1.3.28): back to the ark's entrance once its
+   tablet is read and the escape is on, and to the emperor's tomb once Maria is taken there. */
+static Hit special_hit(Seek *s, const char *lc, const u8 *rw, u32 rn, Hit h) {
+    if (s->now == 4 && !strncmp(lc, "noah_", 5) &&
+        var_named("\xc1\xbe\xc0\xe5\xb9\xe6\xc1\xd6\xbc\xae\xc6\xc7\xc7\xd8\xb5\xb6") == 1 &&
+        var_named("\xbc\xf6\xc6\xdb\xbd\xc3\xc1\xee\xb8\xf0\xb5\xe5") == 0 &&
+        var_named("\xb9\xe6\xc1\xd6\xc5\xbb\xc3\xe2") != 0) {
+        int idx = visited_index("noah_enterance_r");
+        if (idx >= 0) {
+            Hit nh = { 0 }; nh.map = idx; nh.rank = 5; snprintf(nh.sec, sizeof nh.sec, "4-6-5");
+            if (idx == 0) {
+                if (!rw || !mm_rsw_pos(rw, rn, nh.sec, 5, &nh.x, &nh.z)) return h;
+                nh.placed = 1;
+            }
+            return nh;
+        }
+    }
+    if (s->now == 1 && var_named("\xc0\xcc\xc1\xa6\xbf\xec\xb8\xb0\xc8\xb2\xc1\xa6\xc0\xc7\xb9\xa6\xb7\xce\xb0\xa3\xb4\xd9") >= 2 &&
+        var_named("\xb8\xb6\xb8\xae\xbe\xc6\xb1\xf2\xb8\xb2") > 0) {
+        int idx = visited_index("emperor_dungeon07");
+        if (idx >= 0) {
+            Hit nh = { 0 }; nh.map = idx; nh.rank = 5;
+            if (idx == 0) {
+                snprintf(nh.sec, sizeof nh.sec, "\xb8\xc5\xc5\xa9\xb7\xce" "1-34-1");
+                if (!rw || !mm_rsw_pos(rw, rn, nh.sec, (int)strlen(nh.sec), &nh.x, &nh.z)) return h;
+                nh.placed = 1;
+            }
+            return nh;
+        }
+    }
+    return h;
+}
+/* Eden: the way back to Kalvory goes by named passages of the subway and the rails. */
+static const struct { const char *from, *via, *trig; } eden_routes[] = {
+    {"eden_subway", "\xc6\xf3\xc7\xe3\xb7\xce \xb3\xaa\xb0\xa1\xb1\xe2", "\xc6\xf3\xc7\xe3\xb7\xce \xb3\xaa\xb0\xa1\xb1\xe2"},
+    {"eden_subway", "\xb5\xb5\xbd\xc3" "3 \xc1\xf6\xc7\xcf\xb5\xb5\xb7\xce", "\xc1\xf6\xc7\xcf\xb9\xcc\xb7\xce" "2\xc0\xd4\xb1\xb8\xb3\xaa\xb0\xa1\xb1\xe2"},
+    {"eden_subway", "\xb5\xb5\xbd\xc3" "3\xc0\xb8\xb7\xce \xb3\xaa\xb0\xa1\xb1\xe2", "\xb5\xb5\xbd\xc3" "3\xc0\xb8\xb7\xce \xb3\xaa\xb0\xa1\xb1\xe2"},
+    {"eden_subway", "", "\xc1\xf6\xc7\xcf\xb9\xcc\xb7\xce" "1\xc0\xd4\xb1\xb8"},
+    {"eden_city03", "", "3\xb9\xf8\xc1\xf6\xc7\xcf\xb5\xb5\xb7\xce"},
+    {"eden_rail01", "", "\xc1\xf6\xc7\xcf\xb9\xcc\xb7\xce" "1\xc1\xdf\xb0\xa3\xbf\xac\xb0\xe1"},
+    {"eden_rail03", "", "\xc1\xf6\xc7\xcf\xb9\xcc\xb7\xce" "2\xc1\xdf\xb0\xa3\xbf\xac\xb0\xe1"}
+};
+static int eden_route(Seek *s, const char *lc, const u8 *rw, u32 rn, float *qx, float *qz, char *name, int nn) {
+    if (s->now != 4 || strncmp(lc, "eden_", 5) || !strcmp(lc, "eden_kalvory") ||
+        visited_index("eden_kalvory") < 0 || !rw) return 0;
+    for (unsigned i = 0; i < sizeof eden_routes / sizeof *eden_routes; i++) {
+        if (strcmp(eden_routes[i].from, lc)) continue;
+        float x, z;
+        if (eden_routes[i].via[0] &&
+            (!mm_rsw_pos(rw, rn, eden_routes[i].via, (int)strlen(eden_routes[i].via), &x, &z) ||
+             !mm_in_room(NULL, 1, x, z))) continue;
+        if (mm_rsw_pos(rw, rn, eden_routes[i].trig, (int)strlen(eden_routes[i].trig), &x, &z) &&
+            mm_in_room(NULL, 1, x, z)) {
+            *qx = x; *qz = z; snprintf(name, nn, "%s", eden_routes[i].trig);
+            return 1;
+        }
+    }
+    return 0;
+}
+/* Up the ark's halls in order, a floor whose power is still off comes first. */
+static int noah_hall_step(Seek *s, Hit h) {
+    int path[MAXQ], np = 0;
+    for (int i = h.map; i >= 0; i = prev[i]) path[np++] = i;
+    for (int i = np - 1; i > 0; i--) {
+        int n; char want[48];
+        if (sscanf(q[path[i]], "noah_hall%d", &n) != 1) continue;
+        snprintf(want, sizeof want, "noah_hall%d", n + 1);
+        if (strcmp(q[path[i - 1]], want) && !(n == 12 && !strcmp(q[path[i - 1]], "noah_control"))) continue;
+        char vn[48];
+        snprintf(vn, sizeof vn, "\xb9\xe6\xc1\xd6%d\xc3\xfe\xc0\xfc\xbf\xf8\xc4\xd1\xb1\xe2", n);
+        if (var_named(vn) != 0) continue;
+        nneed = 0; add_need(vn, (int)strlen(vn), 1);
+        s->from = 0; seek_pass2 = 1;
+        for (int round = 0; round < 8 && s->from < nneed && !s->step.rank; round++) {
+            s->to = nneed;
+            for (s->at = 0; s->at < qt; s->at++) scan(scr[qs[s->at]].text, 1, seek_step, s);
+            s->from = s->to;
+        }
+        return s->step.rank != 0;
+    }
+    return 0;
 }
 /* the quest mark for the party on map cur at (px, pz): 1 and its place and name, or 0 */
 int quest_find(const char *cur, const u8 *rw, u32 rn, float px, float pz, float *qx, float *qz, char *name, int nn) {
@@ -463,29 +770,55 @@ int quest_find(const char *cur, const u8 *rw, u32 rn, float px, float pz, float 
         scan(scr[qs[s.at]].text, 0, seek_scene, &s);
         for (int k = 0; k < nlinks; k++) if (!links[k].world && !strcmp(links[k].from, q[s.at])) visit(links[k].to, s.at);
     }
-    Hit h = s.best;
-    if (h.rank < 5) {                                    /* nothing sure: what has to be done before the next one */
-        for (begun_only = 1; begun_only >= 0 && !s.step.rank; begun_only--) {
-        nneed = 0; s.from = s.to = 0; for (s.at = 0; s.at < qt; s.at++) scan(scr[qs[s.at]].text, 1, seek_needs, &s);
-        for (int round = 0; round < 8 && s.from < nneed && !s.step.rank; round++) {
-            s.to = nneed; for (s.at = 0; s.at < qt; s.at++) scan(scr[qs[s.at]].text, 1, seek_step, &s);
-            s.from = s.to;
-        }
-        }
-        if (s.step.rank) h = s.step;
+    Hit h = special_hit(&s, lc, rw, rn, s.best);
+    if (eden_route(&s, lc, rw, rn, qx, qz, name, nn)) {
+        if (s.side.rank && h.rank >= 2) { side_on = 1; side_x = s.side.x; side_z = s.side.z; }
+        goal_kind = 1; snprintf(goal, sizeof goal, "eden_kalvory");
+        emu_log("quest: %s, %s", goal, name);
+        return goal_shown = 1;
     }
+    /* in the Grandeur basement the known step counts even beside a sure scene elsewhere */
+    int grandeur = !strcmp(lc, "grandeur_residence_b1");
+    if (h.rank < 5 || grandeur) {                        /* nothing sure: what has to be done before the next one */
+        begun_only = 1; seek_pass2 = 0; known_steps(&s, lc);
+        seek_pass2 = 1; known_steps(&s, lc);
+        if (!s.step.rank) {
+            for (begun_only = 1; begun_only >= 0 && !s.step.rank; begun_only--) {
+            nneed = 0; s.from = s.to = 0; for (s.at = 0; s.at < qt; s.at++) scan(scr[qs[s.at]].text, 1, seek_needs, &s);
+            for (int round = 0; round < 8 && s.from < nneed && !s.step.rank; round++) {
+                s.to = nneed; for (s.at = 0; s.at < qt; s.at++) scan(scr[qs[s.at]].text, 1, seek_step, &s);
+                s.from = s.to;
+            }
+            }
+        }
+        if (s.step.rank && (h.rank < 5 || grandeur)) h = s.step;
+    }
+    if (h.map > 0 && !s.step.rank && noah_hall_step(&s, h)) h = s.step;
     if (s.side.rank && h.rank > 1) { side_on = 1; side_x = s.side.x; side_z = s.side.z; }
     if (!h.rank) return 0;
     if (h.rank == 1 && s.side.rank) h = s.side;
     goal_kind = h.rank >= 3 ? 1 : h.rank == 2 ? 2 : 0; snprintf(goal, sizeof goal, "%s", q[h.map]);
     if (h.talk && !strpbrk(h.sec, "0123456789 \\")) snprintf(goal_who, sizeof goal_who, "%s", h.sec);
     emu_log("quest: %s, %s", goal, h.sec[0] ? h.sec : "on entering");
-    /* in another house of this inside map: out of this one first */
-    if (h.map == 0 && strstr(lc, "_inter") && !mm_reached(h.x, h.z) && way_out(lc, "", rw, rn, px, pz, NULL, qx, qz, name, nn)) return goal_shown = 1;
+    /* in another house of this inside map: out of this one first, by the doors that chain to it */
+    if (h.map == 0 && strstr(lc, "_inter") && !mm_in_room(NULL, 1, h.x, h.z)) {
+        float dx, dz; char dn[48];
+        if (way_out(lc, "", rw, rn, px, pz, NULL, qx, qz, name, nn)) {
+            if (door_chain(lc, rw, rn, px, pz, h.x, h.z, &dx, &dz, dn, sizeof dn)) { *qx = dx; *qz = dz; snprintf(name, nn, "%s", dn); }
+            return goal_shown = 1;
+        }
+        if (door_chain(lc, rw, rn, px, pz, h.x, h.z, qx, qz, name, nn)) return goal_shown = 1;
+        if (mm_in_room(NULL, 0, h.x, h.z)) { *qx = h.x; *qz = h.z; snprintf(name, nn, "%s", h.sec); return goal_shown = 1; }
+        if (nearest_door_fallback(lc, rw, rn, px, pz, h.x, h.z, qx, qz, name, nn)) return goal_shown = 1;
+    }
     if (h.map == 0) { *qx = h.x; *qz = h.z; snprintf(name, nn, "%s", h.sec); return goal_shown = 1; }
-    /* back to the first step: the way out of this map */
+    /* back to the first step: the way out of this map, refined by the door chain to it */
     int st = h.map; while (prev[st] > 0) st = prev[st];
-    if (rw && way_out(lc, q[st], rw, rn, px, pz, st == h.map ? h.sec : NULL, qx, qz, name, nn)) return goal_shown = 1;
+    if (rw && way_out(lc, q[st], rw, rn, px, pz, st == h.map ? h.sec : NULL, qx, qz, name, nn)) {
+        float dx, dz; char dn[48];
+        if (door_chain(lc, rw, rn, px, pz, *qx, *qz, &dx, &dz, dn, sizeof dn)) { *qx = dx; *qz = dz; snprintf(name, nn, "%s", dn); }
+        return goal_shown = 1;
+    }
     return 0;
 }
 /* a scene of no chapter on this map, besides the mark */

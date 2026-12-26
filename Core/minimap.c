@@ -93,7 +93,19 @@ static const ExitFix exits[] = {
      "data/tynie_night.rsw", 49367, 0x0734f3ccu, 7672},
     /* Reuse one separator space for the missing n. */
     {"data/tra_training.ini", "load    rsw \ttra_trainig.rsw", "load   rsw \ttra_training.rsw",
-     "data/tra_training.rsw", 30, 0x7d5a21b9u, 0}
+     "data/tra_training.rsw", 30, 0x7d5a21b9u, 0},
+    /* v1.3.28 additions: the condition names a variable that is never set, a world map point of
+       another field, and the chapter-1 final field instead of its chapter-2 namesake. */
+    {"data/astenn_field01.scr",
+     "if (2\xc0\xe5\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5\xb6\xf3\xc5\xa9\xb8\xae\xb0\xf8\xb7\xab=5)\r\n\tsay \"[\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5]\"\r\n\tsay",
+     "if 2\xc0\xe5\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5\xb6\xf3\xc5\xa9\xb8\xae\xb0\xf8\xb7\xab\xbc\xba\xb0\xf8=2\r\nsay \"[\xbf\xa4\xb7\xf9\xbe\xee\xb5\xe5]\"\r\nsay",
+     "data/astenn_field01.rsw", 0x1bc3, 0x272995c0u, 0x27a},
+    {"data/2_dome_field04.scr", "addworldmappoint 2_lachfield03", "addworldmappoint 2_domefield02",
+     "data/2_dome_field04.rsw", 0x57b, 0xf8b7a37au, 0x121},
+    {"data/2_merhem.scr",
+     "\taddangle 0\r\n\taddplayerangle 0\r\n\tmoveto merhem_field01_final 194 382",
+     "addangle 0\r\naddplayerangle 0\r\n\tmoveto 2_merhem_field01_final 194 382",
+     "data/2_merhem_field01_final.rsw", 0x2d44, 0xe5c44ca8u, 0x218d}
 };
 static const ExitFix *exit_for(const char *path) {
     for (unsigned i = 0; i < sizeof exits / sizeof *exits; ++i)
@@ -117,6 +129,73 @@ static int fix_exit(const ExitFix *rule, u8 *s, u32 n) {
     memcpy(s + rule->at, rule->new_line, len);
     memset(s + rule->at + len, ' ', old - len);
     return 1;
+}
+/* Pictures the release lost or shipped broken (v1.3.28): the archive's own copy is thrown away and a
+   substitute is read instead (kind 0), or a plain picture is made up (kind 1 a TGA, kind 2 a BMP). */
+typedef struct { const char *path; int kind; const char *sub; } LostPic;
+static const LostPic lost_pics[] = {
+    {"data/texture/red240.bmp", 2, NULL},
+    {"data/texture/yuyake.bmp", 0, "data/texture/sky_red.bmp"},
+    {"data/bmp/maria.bmp", 0, "data/bmp/maria01.bmp"},
+    {"data/bmp/\xbc\xbe\xc5\xa9\xb6\xf3\xc6\xae.bmp", 0, "data/bmp/senkurad.bmp"},
+    {"data/texture/snow.tga", 1, NULL},
+    {"data/texture/\xbc\xb1\xc2\xf8\xc0\xe5.tga", 1, NULL},
+    {"data/texture/\xbe\xc6\xbd\xba\xc5\xd7\xb8\xae\xbe\xc6\xc8\xb2\xc1\xa6" "23\xb3\xe2-\xbf\xde\xc2\xca.tga", 1, NULL},
+    {"data/texture/\xbe\xc6\xbd\xba\xc5\xd7\xb8\xae\xbe\xc6\xc8\xb2\xc1\xa6" "23\xb3\xe2-\xbf\xc0\xb8\xa5\xc2\xca.tga", 1, NULL}
+};
+static const LostPic *lost_for(const char *path) {
+    for (unsigned i = 0; i < sizeof lost_pics / sizeof *lost_pics; ++i)
+        if (!strcmp(path, lost_pics[i].path)) return &lost_pics[i];
+    return NULL;
+}
+int lost_picture(const char *path) { return lost_for(path) != NULL; }
+static void put32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
+static u8 *lost_load(const LostPic *lp, u32 *size) {
+    if (lp->kind == 0) return pak_raw(lp->sub, size);
+    if (lp->kind == 2) {                       /* 32x32, 24 bit: red 240 (approximation of the made-up BMP) */
+        u8 *b = calloc(1, 3126 + 1); if (!b) return NULL;
+        b[0] = 'B'; b[1] = 'M'; put32(b + 2, 3126); put32(b + 10, 54); put32(b + 14, 40);
+        put32(b + 18, 32); put32(b + 22, 32); b[26] = 1; b[28] = 24; put32(b + 34, 3072);
+        for (int i = 54; i + 2 < 3126; i += 3) b[i + 2] = 0xf0;
+        *size = 3126; return b;
+    }
+    /* kind 1: a bare 256x64 32-bit TGA header over zeroed pixels (approximation) */
+    u8 *b = calloc(1, 65554 + 1); if (!b) return NULL;
+    b[2] = 2; b[13] = 1; b[14] = 64; b[16] = 32; b[17] = 8;
+    *size = 65554; return b;
+}
+/* data/worldmap.txt (v1.3.28): five points put in the wrong place or under the chapter-1 name.
+   Only the known file (length and checksum) is touched, and only when every row checks out. */
+typedef struct { u32 at; const char *old_line, *new_line, *map; } WorldFix;
+static const WorldFix world_fixes[] = {
+    {5432, "merhemfield02-2\t572 593\t\tmerhem_field02\t\t-3946 352",
+           "merhemfield02-2\t572 593\t\tmerhem_field02\t\t -394 352", "data/merhem_field02.rsw"},
+    {6106, "lachfield03\t\t547 499\t\tlachry_field01a\t\t679 -42",
+           "lachfield03\t\t547 499\t\tlachry_field01a\t\t376 -41", "data/lachry_field01a.rsw"},
+    {11765, "2_merhemfield02-2\t572 593\t\t2_merhem_field02\t\t-3946 352",
+            "2_merhemfield02-2\t572 593\t\t2_merhem_field02\t\t -394 352", "data/2_merhem_field02.rsw"},
+    {12471, "2_lachfield03\t\t547 499\t\t2_lachry_field01a\t\t679 -42",
+            "2_lachfield03\t\t547 499\t\t2_lachry_field01a\t\t376 -41", "data/2_lachry_field01a.rsw"},
+    {14847, "final_field04\t679 581\t\tmerhem_field01_final\t195 395\t\t\t45",
+            "final_field04\t679 581\t2_merhem_field01_final\t195 395\t\t45", "data/2_merhem_field01_final.rsw"}
+};
+static int fix_worldmap(u8 *s, u32 n) {
+    if (!s || n != 0x3bdf || script_checksum(s, n) != 0x75b9a65fu) return 0;
+    for (unsigned i = 0; i < sizeof world_fixes / sizeof *world_fixes; ++i) {
+        const WorldFix *w = &world_fixes[i]; size_t len = strlen(w->old_line);
+        if (strlen(w->new_line) != len || w->at > n - len || memcmp(s + w->at, w->old_line, len)) return 0;
+        int found = 0;
+        for (int k = 0; k < npak; ++k) if (!strcmp(pak[k].name, w->map)) { found = 1; break; }
+        if (!found) return 0;
+    }
+    for (unsigned i = 0; i < sizeof world_fixes / sizeof *world_fixes; ++i)
+        memcpy(s + world_fixes[i].at, world_fixes[i].new_line, strlen(world_fixes[i].new_line));
+    return 1;
+}
+/* the paths whose reading is routed through here (also from the VFS, see vfs.c) */
+int mm_routed_path(const char *path) {
+    return exit_for(path) || lost_for(path) || !strcmp(path, "data/worldmap.txt") ||
+           !strcmp(path, "data/tra_training.scr");
 }
 /* In 261208 the training room has the exit object, but its matching
    Enter handler is in island2.scr. Keep the original script and all
@@ -149,18 +228,27 @@ static int add_training_exit(u8 **script, u32 *size) {
     return 1;
 }
 static u8 *pak_load(const char *name, u32 *size) {
+    const LostPic *lp = lost_for(name);
+    if (lp) return lost_load(lp, size);          /* the archive's own copy is not used */
     u8 *s = pak_raw(name, size);
     if (s && !strcmp(name, "data/tra_training.scr")) add_training_exit(&s, size);
+    else if (s && !strcmp(name, "data/worldmap.txt")) fix_worldmap(s, *size);
     else if (s) fix_exit(exit_for(name), s, *size);
     return s;
 }
-/* Called only for missing loose files, outside the VFS lock. PAK reads
-   re-enter the VFS for data.pak and data20.pak, never for another script. */
+/* Called outside the VFS lock. PAK reads re-enter the VFS for data.pak and
+   data20.pak, never for another routed path. NULL for a script whose known
+   form does not check out, so the caller falls back to the file as it is;
+   a lost picture never falls back to the archive's copy. */
 u8 *route_script(const char *path, u32 *size) {
-    const ExitFix *rule = exit_for(path);
-    if (!size || (!rule && strcmp(path, "data/tra_training.scr"))) return NULL;
+    if (!size || !mm_routed_path(path)) return NULL;
+    const LostPic *lp = lost_for(path);
+    if (lp) return lost_load(lp, size);
     u8 *s = pak_raw(path, size);
-    if (s && (rule ? fix_exit(rule, s, *size) : add_training_exit(&s, size))) return s;
+    if (!s) return NULL;
+    if (!strcmp(path, "data/worldmap.txt")) { fix_worldmap(s, *size); return s; }
+    const ExitFix *rule = exit_for(path);
+    if (rule ? fix_exit(rule, s, *size) : add_training_exit(&s, size)) return s;
     free(s);
     return NULL;
 }
@@ -178,9 +266,10 @@ int mm_pak_list(const char *suffix, char names[][64], int max) {
 /* a trigger or object of a world file by name: its centre */
 int mm_rsw_pos(const u8 *rw, u32 rn, const char *name, int len, float *x, float *z) {
     int other = 0;                /* a match that is neither: used only when there is no better one */
-    for (u32 i = 4; i + len + 1 + 224 <= rn; i++)
+    for (u32 i = 4; i + len + 1 <= rn; i++)
         if (rw[i - 1] == 0 && !memcmp(rw + i, name, len) && rw[i + len] == 0) {
             u32 kind; memcpy(&kind, rw + i - 4, 4); u32 at = i + (kind == 1 ? 212 : 184); float a, b;
+            if (at + 12 > rn) continue;      /* the position lies at a kind-dependent offset */
             memcpy(&a, rw + at, 4); memcpy(&b, rw + at + 8, 4);
             if (!(a == a && b == b && a > -5000 && a < 5000 && b > -5000 && b < 5000)) continue;
             if (kind == 1 || kind == 2) { *x = a; *z = b; return 1; }
@@ -202,6 +291,7 @@ static char cur_map[64];
 static int gw_, gh_, serial; static u8 *cell; static float *hgt;   /* cell: 0 walk, 1 wall, 2 water */
 static u8 *seen;                                                    /* flood fill from the party: the part one can walk to */
 static Mark marks[256]; static int nmarks;
+static float door_cands[256][2]; static int ncands;   /* trigger places of sections that leave the map: unstuck candidates */
 
 static int read_str(u32 a, char *out, int n) {
     if (!gok(a, 16)) return 0;
@@ -289,10 +379,38 @@ static void add_services(const char *s, const u8 *rw, u32 rn) {
     }
 }
 
+/* unstuck candidates: the trigger place of every section that moves the party to another map
+   (moveto/callmap, or warpparty). A section is only counted once it ends. */
+static void add_candidates(const char *s, const u8 *rw, u32 rn) {
+    char sec[48] = ""; int secl = 0, flag = 0;
+    for (const char *l = s; ; ) {
+        const char *e = l ? strchr(l, '\n') : NULL;
+        int len = l ? (e ? (int)(e - l) : (int)strlen(l)) : 0;
+        const char *t = l; while (len && (*t == ' ' || *t == '\t')) { t++; len--; }
+        char line[256]; if (len > 255) len = 255; if (l) { memcpy(line, t, len); line[len] = 0; } else line[0] = 0;
+        char *cc = l && line[0] != '/' ? strstr(line, "::") : NULL;
+        if (!l || cc) {
+            if (flag && secl && rw && ncands < 256) {
+                float x, z;
+                if (mm_rsw_pos(rw, rn, sec, secl, &x, &z)) {
+                    int dup = 0;
+                    for (int i = 0; i < ncands && !dup; i++) dup = door_cands[i][0] == x && door_cands[i][1] == z;
+                    if (!dup) { door_cands[ncands][0] = x; door_cands[ncands][1] = z; ncands++; }
+                }
+            }
+            if (!l) break;
+            secl = (int)(cc - line); if (secl > 47) secl = 47;
+            memcpy(sec, line, secl); sec[secl] = 0; flag = 0;
+        } else if (secl && (starts(line, "moveto") || starts(line, "callmap"))) flag = 1;
+        else if (secl && starts(line, "warpparty")) flag = 2;
+        l = e ? e + 1 : NULL;
+    }
+}
+
 static void load_map(const char *name) {
     snprintf(cur_map, sizeof cur_map, "%s", name); serial++;
     free(cur_rw); cur_rw = NULL; cur_rn = 0;
-    free(cell); free(hgt); free(seen); cell = NULL; hgt = NULL; seen = NULL; gw_ = gh_ = 0; nmarks = 0;
+    free(cell); free(hgt); free(seen); cell = NULL; hgt = NULL; seen = NULL; gw_ = gh_ = 0; nmarks = 0; ncands = 0;
     char base[80], path[96]; snprintf(base, sizeof base, "%s", name);
     for (char *c = base; *c; c++) { if (*c == '\\') *c = '/'; else if (*c >= 'A' && *c <= 'Z') *c += 32; }
     char *dot = strrchr(base, '.'); if (dot && !strchr(dot, '/')) *dot = 0;
@@ -354,6 +472,7 @@ static void load_map(const char *name) {
             if (e) *e = '\n'; l = e ? e + 1 : NULL;
         }
     }
+    if (s && rw) add_candidates((const char *)s, rw, rn);
     if (rw) { add_stairs(rw, rn); if (s) add_services((const char *)s, rw, rn); }
     free(s); cur_rw = rw; cur_rn = rn; quest_for = -1;
     emu_log("minimap: %s %dx%d, %d places", b, gw_, gh_, nmarks);
@@ -401,12 +520,250 @@ int mm_reached(float x, float z) {
     return 0;
 }
 
+/* ---- rooms and getting unstuck (v1.3.28) ----
+   A room is the part of the walk grid one can walk to from a cell. Inside maps (_inter) hold many
+   houses floating in a void whose cells are walkable at one height; that height is told by the
+   border cells. The exact height step the original flood allows is not known; like the seen flood
+   above, this one only keeps out of the void (approximation). */
+static int cell_col(float x) { return (int)lrintf((gw_ * 2.5f + x) / 5); }
+static int cell_row(float z) { return (int)lrintf((gh_ * 2.5f + z) / 5); }
+static float inter_void_height(void) {
+    if (!strstr(cur_map, "_inter") || !hgt || gw_ <= 0 || gh_ <= 0) return 0;
+    float best_h = 0; int best_n = 0;
+    for (int r = 0; r < gh_; r++) for (int c = 0; c < gw_; c++) {
+        if (c && r && c < gw_ - 1 && r < gh_ - 1) continue;
+        float h = hgt[r * gw_ + c]; if (h != h) continue;
+        int n = 0;
+        for (int rr = 0; rr < gh_; rr++) for (int cc = 0; cc < gw_; cc++) {
+            if (cc && rr && cc < gw_ - 1 && rr < gh_ - 1) continue;
+            if (hgt[rr * gw_ + cc] == h) n++;
+        }
+        if (n > best_n) { best_n = n; best_h = h; }
+    }
+    return best_n > gw_ + gh_ ? best_h : 0;
+}
+static void room_flood_into(int start, u8 *mask) {
+    int w = gw_, h = gh_;
+    float void_h = inter_void_height(), start_h = hgt[start];
+    int novoid = start_h != void_h;
+    int *q = malloc(sizeof(int) * (size_t)w * h); if (!q) return;
+    int qh = 0, qt = 0; q[qt++] = start; mask[start] = 1;
+    while (qh < qt) {
+        int i = q[qh++], c = i % w, r = i / w;
+        int nb[4] = { c > 0 ? i - 1 : -1, c < w - 1 ? i + 1 : -1, r > 0 ? i - w : -1, r < h - 1 ? i + w : -1 };
+        for (int k = 0; k < 4; k++)
+            if (nb[k] >= 0 && !mask[nb[k]] && cell[nb[k]] != 1 && !(novoid && hgt[nb[k]] == void_h)) { mask[nb[k]] = 1; q[qt++] = nb[k]; }
+    }
+    free(q);
+}
+/* the room around a place, as a gw*gh mask the caller frees; NULL when there is none */
+u8 *mm_room(float x, float z) {
+    if (!cell || !hgt || gw_ <= 0 || gh_ <= 0) return NULL;
+    int c0 = cell_col(x), r0 = cell_row(z), best = -1, bd = 1 << 30;
+    for (int radius = 4; radius <= 5 && best < 0; ++radius)
+        for (int dr = -radius; dr <= radius; ++dr)
+            for (int dc = -radius; dc <= radius; ++dc) {
+                int c = c0 + dc, r = r0 + dr, d = dc * dc + dr * dr;
+                if (c < 0 || r < 0 || c >= gw_ || r >= gh_ || d >= bd || cell[r * gw_ + c] == 1) continue;
+                bd = d; best = r * gw_ + c;
+            }
+    if (best < 0) return NULL;
+    u8 *mask = calloc((size_t)gw_ * gh_, 1); if (!mask) return NULL;
+    room_flood_into(best, mask);
+    if (!mask[best]) { free(mask); return NULL; }
+    return mask;
+}
+/* is a place in a room (buf NULL: the part the party can walk to)? flag narrows the search */
+int mm_in_room(const u8 *buf, int flag, float x, float z) {
+    const u8 *mask = buf ? buf : seen;
+    if (!mask || gw_ <= 0 || gh_ <= 0) return 0;
+    int c = cell_col(x), r = cell_row(z), rad = flag ? 3 : 6;
+    for (int dr = -rad; dr <= rad; dr++) for (int dc = -rad; dc <= rad; dc++) {
+        int cc = c + dc, rr = r + dr;
+        if (cc >= 0 && rr >= 0 && cc < gw_ && rr < gh_ && mask[rr * gw_ + cc]) return 1;
+    }
+    return 0;
+}
+/* a trigger standing on a placed model (a bridge, a lift) rather than on the ground:
+   its height is well above the ground cell under it */
+static int on_model_at(float x, float y, float z) {
+    int c = cell_col(x), r = cell_row(z);
+    if (c < 0 || r < 0 || c >= gw_ || r >= gh_) return 0;
+    return y > -5000 && y > hgt[r * gw_ + c] - 15;
+}
+int mm_on_model(const u8 *rw, u32 rn, const char *name, int len) {
+    if (!rw || !hgt || gw_ <= 0 || gh_ <= 0) return 0;
+    float fx = 0, fz = 0; int have = 0;
+    for (u32 i = 4; i + len + 1 <= rn; i++)
+        if (rw[i - 1] == 0 && !memcmp(rw + i, name, len) && rw[i + len] == 0) {
+            u32 kind; memcpy(&kind, rw + i - 4, 4); u32 at = i + (kind == 1 ? 212 : 184);
+            if (at + 12 > rn) continue;
+            float p[3]; memcpy(p, rw + at, 12);
+            if (!(p[0] == p[0] && p[1] == p[1] && p[2] == p[2] && p[0] > -5000 && p[0] < 5000 && p[2] > -5000 && p[2] < 5000)) continue;
+            if (kind >= 3) return on_model_at(p[0], p[1], p[2]);
+            if (!have) { fx = p[0]; fz = p[2]; have = 1; continue; }
+            if (p[0] == fx && p[2] == fz) return on_model_at(p[0], p[1], p[2]);
+        }
+    return 0;
+}
+/* the nearest walkable cell to (cc, cr) within maxr cells: in mask when given, else not in the void */
+static int nearest_walk(int cc, int cr, const u8 *mask, float void_h, int inter, int maxr) {
+    int best = -1, bd = 1 << 30;
+    for (int dr = -maxr; dr <= maxr; dr++) for (int dc = -maxr; dc <= maxr; dc++) {
+        int c = cc + dc, r = cr + dr, d = dc * dc + dr * dr;
+        if (c < 0 || r < 0 || c >= gw_ || r >= gh_ || d >= bd) continue;
+        int i = r * gw_ + c;
+        if (cell[i] != 0) continue;
+        if (mask ? !mask[i] : (inter && hgt[i] == void_h)) continue;
+        bd = d; best = i;
+    }
+    return best;
+}
+/* Where to put a stuck party: near the nearest door out (1), else near a stair or service mark
+   or in the room it stands in (2), 0 when nowhere. The score constants and the BFS depth are the
+   original's; which distance each kind aims for, and the search radii, are approximations. */
+static int unstuck_find(float x, float z, float *out_x, float *out_y, float *out_z) {
+    if (gw_ <= 0 || gh_ <= 0 || !cell || !hgt) return 0;
+    int inter = strstr(cur_map, "_inter") != NULL;
+    float void_h = inter ? inter_void_height() : 0;
+    int pc = cell_col(x), pr = cell_row(z);
+    u8 *room = NULL;
+    if (pc >= 0 && pr >= 0 && pc < gw_ && pr < gh_ && cell[pr * gw_ + pc] == 0) {
+        room = calloc((size_t)gw_ * gh_, 1);
+        if (room) room_flood_into(pr * gw_ + pc, room);
+    }
+    int best = -1, best_kind = 2; float best_d2 = 1e30f;
+    for (int tier = 0; tier < 2; tier++) {           /* doors first, then stairs and services */
+        int n = tier ? nmarks : ncands;
+        for (int i = 0; i < n; i++) {
+            float cx, cz;
+            if (tier) { if (marks[i].kind < 4) continue; if (marks[i].kind == 8 && quest_flag(marks[i].name)) continue; cx = marks[i].x; cz = marks[i].z; }
+            else { cx = door_cands[i][0]; cz = door_cands[i][1]; }
+            float d2 = (cx - x) * (cx - x) + (cz - z) * (cz - z);
+            if (d2 >= best_d2) continue;
+            int cc = cell_col(cx), cr = cell_row(cz);
+            if (cc < -7 || cr < -7 || cc >= gw_ + 7 || cr >= gh_ + 7) continue;
+            int maxr = tier ? 3 : inter ? 6 : 3;
+            int idx = room ? nearest_walk(cc, cr, room, void_h, inter, maxr) : -1;
+            if (idx < 0) idx = nearest_walk(cc, cr, NULL, void_h, inter, maxr);
+            if (idx >= 0) { best = idx; best_kind = tier; best_d2 = d2; }
+        }
+    }
+    int start; u8 *mask = NULL;
+    if (best >= 0 && (inter || best_kind == 0)) {
+        start = best;
+        mask = calloc((size_t)gw_ * gh_, 1);
+        if (mask) room_flood_into(start, mask);
+    } else if (room) {
+        start = pr * gw_ + pc; mask = room; room = NULL;
+    } else {
+        start = nearest_walk(pc, pr, NULL, void_h, inter, 32);
+        if (start < 0) { free(room); return 0; }
+        mask = calloc((size_t)gw_ * gh_, 1);
+        if (mask) room_flood_into(start, mask);
+    }
+    free(room);
+    if (!mask) return 0;
+    /* breadth first to depth 11 in the room; the most open cell a little way from the start wins */
+    static const int aim[3] = { 5, 3, 5 };           /* door, mark, own room (approximation) */
+    int w = gw_, h = gh_, sc = start % w, sr = start / w;
+    int *dist = malloc(sizeof(int) * (size_t)w * h), *q = malloc(sizeof(int) * (size_t)w * h);
+    if (!dist || !q) { free(dist); free(q); free(mask); return 0; }
+    for (int i = 0; i < w * h; i++) dist[i] = -1;
+    int qh = 0, qt = 0, chosen = start; float best_score = -1e30f;
+    dist[start] = 0; q[qt++] = start;
+    while (qh < qt) {
+        int i = q[qh++], c = i % w, r = i / w;
+        if (cell[i] == 0) {
+            int d = (int)sqrt((double)((c - sc) * (c - sc) + (r - sr) * (r - sr)));
+            int inner = 0, open = 0;
+            for (int dr = -2; dr <= 2; dr++) for (int dc = -2; dc <= 2; dc++) {
+                int cc = c + dc, rr = r + dr;
+                if (cc < 0 || rr < 0 || cc >= w || rr >= h || !mask[rr * w + cc] || cell[rr * w + cc] == 1) continue;
+                open++; if (dc >= -1 && dc <= 1 && dr >= -1 && dr <= 1) inner++;
+            }
+            float score = (d >= 3 ? 15 : 0) + (d >= 5 ? 60 : 0) - 12 * abs(d - aim[best_kind]) + 13 * inner + 7 * open;
+            if (score > best_score) { best_score = score; chosen = i; }
+        }
+        if (dist[i] >= 11) continue;
+        int nb[4] = { c > 0 ? i - 1 : -1, c < w - 1 ? i + 1 : -1, r > 0 ? i - w : -1, r < h - 1 ? i + w : -1 };
+        for (int k = 0; k < 4; k++)
+            if (nb[k] >= 0 && dist[nb[k]] < 0 && mask[nb[k]] && cell[nb[k]] != 1) { dist[nb[k]] = dist[i] + 1; q[qt++] = nb[k]; }
+    }
+    free(dist); free(q); free(mask);
+    *out_x = (chosen % w + 0.5f) * 5 - gw_ * 2.5f;
+    *out_z = (chosen / w + 0.5f) * 5 - gh_ * 2.5f;
+    *out_y = hgt[chosen] == hgt[chosen] ? hgt[chosen] : 0;
+    return best_kind == 0 ? 1 : 2;
+}
+static int field_player(char *map, int n, float *x, float *z, u32 *player) {
+    float yaw;
+    if (!field_state(map, n, x, z, &yaw)) return 0;
+    u32 f = rd32(FRAME_PTR), ctx = rd32(f + 8);
+    if (!gok(ctx, 0x100)) return 0;
+    *player = rd32(ctx + 0x30);
+    return gok(*player, 0x150);
+}
+/* 0 nowhere to go (or not walking the field), 1 by a door, 2 by a mark or in the same room */
+int emu_unstuck_status(void) {
+    char map[64]; float x, z; u32 player;
+    if (!M || !field_player(map, sizeof map, &x, &z, &player)) return 0;
+    pthread_mutex_lock(&mmx);
+    if (strcmp(map, cur_map)) load_map(map);
+    float tx, ty, tz; int r = unstuck_find(x, z, &tx, &ty, &tz);
+    pthread_mutex_unlock(&mmx);
+    return r;
+}
+static struct { char map[64]; float tx, ty, tz, sx, sz; u32 player; volatile int pending; } unstuck_req;
+int emu_request_unstuck(void) {
+    char map[64]; float x, z; u32 player;
+    if (!M || !field_player(map, sizeof map, &x, &z, &player)) return 0;
+    pthread_mutex_lock(&mmx);
+    if (strcmp(map, cur_map)) load_map(map);
+    float tx, ty, tz; int r = unstuck_find(x, z, &tx, &ty, &tz);
+    if (r) {
+        snprintf(unstuck_req.map, sizeof unstuck_req.map, "%s", map);
+        unstuck_req.tx = tx; unstuck_req.ty = ty; unstuck_req.tz = tz;
+        unstuck_req.sx = x; unstuck_req.sz = z; unstuck_req.player = player;
+        __atomic_store_n(&unstuck_req.pending, 1, __ATOMIC_SEQ_CST);
+    }
+    pthread_mutex_unlock(&mmx);
+    return r != 0;
+}
+/* on the game's thread, from the input polling: move the whole party, but only if nothing
+   has changed since the request was made */
+void minimap_unstuck_tick(void) {
+    if (!__atomic_exchange_n(&unstuck_req.pending, 0, __ATOMIC_SEQ_CST)) return;
+    char map[64]; float x, z; u32 player;
+    if (!M || !field_player(map, sizeof map, &x, &z, &player)) return;
+    if (strcmp(map, unstuck_req.map) || player != unstuck_req.player) return;
+    if (fabsf(x - unstuck_req.sx) >= 1.0f || fabsf(z - unstuck_req.sz) >= 1.0f) return;
+    u32 seen_obj[16]; int n = 0;
+    for (u32 obj = player; obj && n < 16 && gok(obj, 0x150); obj = rd32(obj + 0x148)) {
+        int dup = 0; for (int i = 0; i < n && !dup; i++) dup = seen_obj[i] == obj;
+        if (dup) break;
+        seen_obj[n++] = obj;
+        memcpy(M + obj + 4, &unstuck_req.tx, 4);
+        memcpy(M + obj + 8, &unstuck_req.ty, 4);
+        memcpy(M + obj + 0xc, &unstuck_req.tz, 4);
+    }
+    pthread_mutex_lock(&mmx);
+    if (!strcmp(map, cur_map) && gw_ > 0 && seen) {
+        memset(seen, 0, (size_t)gw_ * gh_);
+        flood(cell_col(unstuck_req.tx), cell_row(unstuck_req.tz));
+    }
+    pthread_mutex_unlock(&mmx);
+    emu_log("unstuck: %s (%.1f, %.1f) -> (%.1f, %.1f, %.1f) party=%d", map,
+            unstuck_req.sx, unstuck_req.sz, unstuck_req.tx, unstuck_req.ty, unstuck_req.tz, n);
+}
+
 /* ---- frontend API ---- */
 /* out: serial, x, z, yaw. 0 when the party is not walking a field map */
 void emu_capture_field(FieldTag *tag) {
     float x, z, yaw;
     memset(tag, 0, sizeof *tag);
     if (!M || !field_state(tag->name, sizeof tag->name, &x, &z, &yaw)) tag->name[0] = 0;
+    tag->flag = !strcasecmp(tag->name, "staff_roll");
 }
 
 static int field_matches(const FieldTag *tag, const char *map) {

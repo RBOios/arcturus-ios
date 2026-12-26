@@ -81,6 +81,35 @@ final class Prefs {
     func setTextIndex(speech: Bool, _ i: Int) {
         ud.set(i, forKey: speech ? "speechSize" : "menuSize")
     }
+    /// 1.3.28 dialogue box at 100%: false = the game's original box,
+    /// true = redraw it avoiding the pad buttons (Android speechAvoid,
+    /// default original). Only offered at 100%; above that the enlarged
+    /// dialogue always avoids the buttons.
+    var speechAvoid: Bool {
+        get { bool("speechAvoid", false) }
+        set { ud.set(newValue, forKey: "speechAvoid") }
+    }
+    /// 1.3.28 cheats (Android Prefs cheats/cheatReward): a toggle mask
+    /// (1 god, 2 magic/CP, 4 one-hit, 8 calm) and an index into
+    /// cheatRewards. Everything defaults off / 1x and persists.
+    static let cheatRewards = [1, 2, 5, 10]
+    var cheats: Int {
+        get { int("cheats", 0) & 15 }
+        set { ud.set(newValue & 15, forKey: "cheats") }
+    }
+    var cheatReward: Int {
+        get {
+            let v = int("cheatReward", 0)
+            return v >= 0 && v < Prefs.cheatRewards.count ? v : 0
+        }
+        set { ud.set(newValue, forKey: "cheatReward") }
+    }
+    var cheatsOn: Bool { cheats != 0 || cheatReward != 0 }
+    /// Send the stored cheats to the core (Android applyCheats): once
+    /// before emu_init at start, and after every cheat-page change.
+    func applyCheats() {
+        emu_set_cheats(Int32(cheats), Int32(Prefs.cheatRewards[cheatReward]))
+    }
     /// One launch only (Android 1.3.14 skipNextResume): set from the error
     /// screen so the next launch starts at the title instead of resuming
     /// into the state that just failed. A manual state selection (the

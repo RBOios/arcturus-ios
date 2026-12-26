@@ -16,6 +16,11 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
     var onApplyResolution: (() -> Void)?
     private let prefs = Prefs.shared
     private var valueLabels: [String: UILabel] = [:]
+    private var speechAvoidRow: UIView?
+
+    private func updateSpeechAvoidRow() {
+        speechAvoidRow?.isHidden = prefs.textSize(speech: true) != 100
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -93,8 +98,21 @@ final class SettingsViewController: UIViewController, UIDocumentPickerDelegate {
         // through the content-size category (applyMenuTextSize there).
         stack.addArrangedSubview(segmentedRow("대사 글씨 크기",
             items: Prefs.textPercent.map { "\($0)%" }, selected: prefs.textIndex(speech: true)) { [weak self] i, _ in
-            self?.prefs.setTextIndex(speech: true, i); self?.changed()
+            guard let self else { return }
+            self.prefs.setTextIndex(speech: true, i)
+            self.updateSpeechAvoidRow()
+            self.changed()
         })
+        // 1.3.28: the dialogue-box choice exists only at 100% (above
+        // that the enlarged dialogue always avoids the buttons), so the
+        // row hides and returns as the size above crosses 100%.
+        speechAvoidRow = segmentedRow("대사창",
+            items: ["게임 원래 대사창", "버튼을 피해 다시 그리기"],
+            selected: prefs.speechAvoid ? 1 : 0) { [weak self] i, _ in
+            self?.prefs.speechAvoid = i == 1; self?.changed()
+        }
+        if let speechAvoidRow { stack.addArrangedSubview(speechAvoidRow) }
+        updateSpeechAvoidRow()
         stack.addArrangedSubview(segmentedRow("메뉴 글씨 크기",
             items: Prefs.textPercent.map { "\($0)%" }, selected: prefs.textIndex(speech: false)) { [weak self] i, _ in
             self?.prefs.setTextIndex(speech: false, i); self?.changed()

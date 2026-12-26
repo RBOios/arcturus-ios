@@ -105,8 +105,8 @@ void emu_service_pause(void) {
 extern void hle_init(void);
 static void *thread_fn(void *arg) {
     (void)arg; vtime_set(1000);
-    extern void talk_service(void);
-    while (!emu_quit && !cpu_halted) { cpu_exec(); talk_service(); if (emu_pause_req && !state_pending()) emu_service_pause(); }
+    extern void talk_service(void); extern void cheat_service(void);
+    while (!emu_quit && !cpu_halted) { cpu_exec(); talk_service(); cheat_service(); if (emu_pause_req && !state_pending()) emu_service_pause(); }
     emu_log("emulation thread end: %s", cpu_halted ? cpu_halt_msg : "quit");
     if (fecb && fecb->on_exit) fecb->on_exit(fecb->ud); return NULL;
 }
@@ -156,6 +156,7 @@ int emu_init(const char *game, const char *save, const char *font, FrontendCallb
     emu_log("[boot] loading %s", exe);
     if (mod_load(exe) != EXE_BASE) { snprintf(err, errlen, "cannot load %s", exe); emu_log("[boot] mod_load failed"); return 0; }
     C.r[ESP] = STACK_HI - 0x100; push32(0); C.eip = EXE_BASE + mod_by_addr(EXE_BASE)->entry; extern void ddraw_hooks(void); ddraw_hooks(); hotfix_init(); extern void talk_init(void); talk_init(); extern void uifix_init(void); uifix_init(); extern void bridge_init(void); bridge_init();
+    extern void cheat_init(void); cheat_init(); extern void scriptfix_init(void); scriptfix_init();
     return 1;
 }
 void emu_start(void) {

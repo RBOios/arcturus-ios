@@ -12,8 +12,10 @@ int  emu_init(const char *game_path, const char *save_dir, const char *font_dir,
 void emu_start(void);
 int emu_game_file(const char *rel, uint8_t **out);     /* a file as the game sees it (its own saves too): size, -1 if missing; *out is malloc'ed */
 int  emu_story_text(void);
-/* Keep the field identity with the frame that the GL view actually acquired. */
-typedef struct { char name[64]; } FieldTag;
+/* Keep the field identity with the frame that the GL view actually acquired.
+   flag (1.3.28): 1 on the staff_roll field frame, else 0; emu_view_frame
+   surfaces it as is_new bit2 so the UI can dim the pad over the credits. */
+typedef struct { char name[64]; int flag; } FieldTag;
 void emu_capture_field(FieldTag *tag);
 int emu_minimap_for_frame(float *out, const FieldTag *tag);
 int emu_view_minimap(float *out);
@@ -28,7 +30,10 @@ void emu_set_scale(int s);                              /* render resolution: s 
 int  emu_need_index(void);                              /* first launch from a zip: big files need an index, */
 int  emu_build_index(void);                             /* which is built here (any thread) ... */
 int  emu_index_progress(void);                          /* ... 0..100 */
-int  emu_view_frame(int *w, int *h, int *is_new);       /* GL thread of the user interface: texture with the newest frame, 0 = none */
+int  emu_view_frame(int *w, int *h, int *is_new);       /* GL thread of the user interface: texture with the newest frame, 0 = none.
+                                                           *is_new is a bitmask (1.3.28): bit0 (1) the frame number changed,
+                                                           bit1 (2) the frame's dialogue was drawn with a stale speech
+                                                           config generation, bit2 (4) staff_roll credits (FieldTag.flag) */
 void emu_view_reset(void);                              /* the GL context was lost */
 void emu_shutdown(void);
 void emu_set_pause(int paused);
@@ -61,3 +66,14 @@ void emu_set_volumes(float bgm, float se);
 
 void emu_set_log(void (*sink)(const char *));
 void emu_perf(double *fps, double *cpu);
+
+/* Cheats (1.3.28, cheat.c). Toggle mask bits: 1 god (HP/barrier kept, no
+   status ailments), 2 infinite magic/CP, 4 one-hit wins (some story battles
+   excluded), 8 no battle on enemy contact. The reward multiplier is the
+   value itself (1/2/5/10), applied to battle experience and money. Safe to
+   call before emu_init: the setting is stored and applied by cheat_init. */
+void emu_set_cheats(int mask, int reward_multiplier);
+int  emu_cheat_do(int code);        /* one-shot: 1 heal the whole party, 2 fill money (999,999); 1 = queued, 0 = cannot now (not started / not on a field) */
+int  emu_cheat_gold(void);          /* current money, -1 = unknown / not on a field, -2 = this game file cannot be cheated */
+int  emu_unstuck_status(void);      /* <=0 cannot move (not on a field), 1 = on a field, can move, 2 = stuck detected */
+int  emu_request_unstuck(void);     /* >0 queued: the party is moved to a nearby safe road on the next tick; <=0 failed */
