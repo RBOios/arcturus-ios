@@ -136,8 +136,18 @@ static void del_marker(const char *rel, char *out, int n) {
     snprintf(out, n, "%s/deleted/%s", cfg.save_dir, t);
 }
 static int is_deleted(const char *rel) { char p[1200]; struct stat st; del_marker(rel, p, sizeof p); return stat(p, &st) == 0; }
+/* After a save-folder import, never fall back to pre-existing Save/ files in the original game folder or archive. */
+static int save_isolated(void) {
+    char p[1200]; struct stat st;
+    snprintf(p, sizeof p, "%s/files/save/.isolated", cfg.save_dir);
+    return stat(p, &st) == 0;
+}
+static int is_save_isolated(const char *rel) {
+    return (!strcmp(rel, "save") || !strncmp(rel, "save/", 5)) && save_isolated();
+}
 
 static Entry *src_entry(const char *rel) {
+    if (is_save_isolated(rel)) return NULL;
     char full[1024]; snprintf(full, sizeof full, "%s%s", root_prefix, rel);
     Entry *e = find_entry(full);
     if (e && is_deleted(rel)) return NULL;
@@ -218,9 +228,11 @@ int vfs_stat(const char *rel, u32 *size) {
     u32 n = 0;
     u8 *script = fallback_script(rel, &n);
     if (script) { free(script); if (size) *size = n; return 1; }
-    char full[1024]; snprintf(full, sizeof full, "%s%s%s", root_prefix, rel, *rel ? "/" : "");
-    size_t l = strlen(full);
-    for (int i = 0; i < nents; i++) if (!strncmp(ents[i].name, full, l)) return 2;
+    if (!is_save_isolated(rel)) {
+        char full[1024]; snprintf(full, sizeof full, "%s%s%s", root_prefix, rel, *rel ? "/" : "");
+        size_t l = strlen(full);
+        for (int i = 0; i < nents; i++) if (!strncmp(ents[i].name, full, l)) return 2;
+    }
     /* fallback paths are not negative-cached: vfs_open retries the
        fallback, so vfs_stat must not report them missing from the cache */
     if (!fallback_path(rel)) neg_add(rel);
@@ -427,7 +439,7 @@ int vfs_remove(const char *rel) {
     char hp[1200]; int t = vfs_stat(rel, NULL); if (t != 1) return 0;
     overlay_path(rel, hp, sizeof hp); remove(hp);
     char full[1024]; snprintf(full, sizeof full, "%s%s", root_prefix, rel);
-    if (find_entry(full)) { char m[1200]; del_marker(rel, m, sizeof m); mkdirs_for(m); FILE *f = fopen(m, "wb"); if (f) fclose(f); }
+    if (!is_save_isolated(rel) && find_entry(full)) { char m[1200]; del_marker(rel, m, sizeof m); mkdirs_for(m); FILE *f = fopen(m, "wb"); if (f) fclose(f); }
     neg_drop(rel);
     return 1;
 }
@@ -450,14 +462,16 @@ int vfs_list(const char *pattern, int idx, char *name, int nl, u32 *size, int *i
     char hp[1200]; overlay_path(dir, hp, sizeof hp);
     DIR *d = opendir(hp);
     if (d) { struct dirent *de; while ((de = readdir(d))) { if (de->d_name[0] == '.') continue; char t[300]; snprintf(t, sizeof t, "%s", de->d_name); norm(t); if (wild(pt, t)) EMIT(t); } closedir(d); }
-    char full[1024]; snprintf(full, sizeof full, "%s%s%s", root_prefix, dir, *dir ? "/" : ""); size_t l = strlen(full);
-    for (int i = 0; i < nents; i++) {
-        if (strncmp(ents[i].name, full, l)) continue;
-        char t[300]; snprintf(t, sizeof t, "%s", ents[i].name + l); char *s = strchr(t, '/');
-        if (s) *s = 0;
-        char rel[900]; snprintf(rel, sizeof rel, "%s%s%s", dir, *dir ? "/" : "", t);
-        if (!s && is_deleted(rel)) { char op[1200]; struct stat st; overlay_path(rel, op, sizeof op); if (stat(op, &st)) continue; }
-        if (wild(pt, t)) EMIT(t);
+    if (!is_save_isolated(dir)) {
+        char full[1024]; snprintf(full, sizeof full, "%s%s%s", root_prefix, dir, *dir ? "/" : ""); size_t l = strlen(full);
+        for (int i = 0; i < nents; i++) {
+            if (strncmp(ents[i].name, full, l)) continue;
+            char t[300]; snprintf(t, sizeof t, "%s", ents[i].name + l); char *s = strchr(t, '/');
+            if (s) *s = 0;
+            char rel[900]; snprintf(rel, sizeof rel, "%s%s%s", dir, *dir ? "/" : "", t);
+            if (!s && is_deleted(rel)) { char op[1200]; struct stat st; overlay_path(rel, op, sizeof op); if (stat(op, &st)) continue; }
+            if (wild(pt, t)) EMIT(t);
+        }
     }
     if (idx >= ns) return 0;
     snprintf(name, nl, "%s", seen[idx]);

@@ -5,6 +5,7 @@
 #include "state.h"
 #include "user.h"
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
@@ -20,6 +21,7 @@
 #endif
 
 volatile int emu_pause_req, emu_exit_req;
+static _Atomic int emu_paused_now;
 static volatile int emu_quit; static pthread_t thr; static int thr_started; static FrontendCallbacks *fecb;
 double emu_speed = 1.0; static volatile double speed_req = 1.0;
 
@@ -89,6 +91,16 @@ int emu_mouse_enabled(void) { return mouse_enabled(); }
 int emu_message(char *cp949, int cap) { static int seen; if (user_msgbox_seq == seen) return 0; seen = user_msgbox_seq; snprintf(cp949, cap, "%s", user_msgbox_text); return 1; }
 void emu_set_speed(double s) { speed_req = s > 0 ? s : 1; }
 void emu_set_pause(int p) { emu_pause_req = p; cpu_stop = 1; }
+int emu_wait_paused(int timeout_ms) {
+    if (!thr_started || cpu_halted || emu_quit) return 1;
+    emu_set_pause(1);
+    u64 t0 = host_ms();
+    while (thr_started && !cpu_halted && !emu_quit && !emu_paused_now) {
+        if (timeout_ms >= 0 && (int)(host_ms() - t0) >= timeout_ms) return 0;
+        host_sleep_us(1000);
+    }
+    return 1;
+}
 const char *emu_error(void) { return cpu_halted && !emu_exit_req ? cpu_halt_msg : ""; }
 int emu_exited(void) { return emu_exit_req || cpu_halted; }
 extern void (*emu_log_sink)(const char *); void emu_set_log(void (*s)(const char *)) { emu_log_sink = s; }
@@ -98,7 +110,9 @@ int emu_state_peek_thumb(const char *p, uint32_t *o) { return state_peek_thumb(p
 
 void emu_service_pause(void) {
     if (!emu_pause_req) return; vtime_freeze(1);
+    emu_paused_now = 1;
     while (emu_pause_req && !emu_quit) { if (state_pending() && hle_depth == 0) break; gfx_service(); host_sleep_us(5000); }
+    emu_paused_now = 0;
     vtime_freeze(0);
 }
 /* ---------------- boot ---------------- */
@@ -112,7 +126,7 @@ static void *thread_fn(void *arg) {
 }
 int emu_init(const char *game, const char *save, const char *font, FrontendCallbacks *cb, char *err, int errlen) {
     fecb = cb; snprintf(cfg.game_path, sizeof cfg.game_path, "%s", game); snprintf(cfg.save_dir, sizeof cfg.save_dir, "%s", save); snprintf(cfg.font_path, sizeof cfg.font_path, "%s", font ? font : ""); winmm_set_frontend(cb);
-    cpu_halted = 0; emu_exit_req = 0; emu_quit = 0; emu_pause_req = 0;
+    cpu_halted = 0; emu_exit_req = 0; emu_quit = 0; emu_pause_req = 0; emu_paused_now = 0;
     if (!M) {
 #ifdef _WIN32
         M = VirtualAlloc(NULL, MEM_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);

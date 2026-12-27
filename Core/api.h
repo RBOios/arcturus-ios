@@ -38,6 +38,7 @@ int  emu_view_frame(int *w, int *h, int *is_new);       /* GL thread of the user
 void emu_view_reset(void);                              /* the GL context was lost */
 void emu_shutdown(void);
 void emu_set_pause(int paused);
+int  emu_wait_paused(int timeout_ms);
 void emu_set_speed(double speed);
 void emu_key(int vk, int down);
 /* controller functions, see pad.c */
