@@ -272,7 +272,6 @@ static int present_speech(GLuint output, int n) {
     SpeechConfig config = reading;
     int generation = speech_generation;
     pthread_mutex_unlock(&smx);
-    if (config.percent == 100 && !speech_overlaps(letters, n, &config)) return 0;
     SpeechPoint pos[SPEECH_LIMIT];
     int top, percent = speech_fit(letters, n, pos, GW, GH, &config, &top);
     if (!percent) return 0;
