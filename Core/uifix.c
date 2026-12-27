@@ -39,8 +39,14 @@ static int box_at(u32 a, int *step) {
 /* the game over widget's reads of the mouse: call 0x44CCF0 (x) and call 0x604E70 (y) */
 #define GO_MX 0x60324Cu
 #define GO_MY 0x603259u
-static int call_to(u32 a, u32 t) { return rd8(a) == 0xE8 && a + 5 + rd32(a + 1) == t; }
-static u32 thunk_x, thunk_y;
+static int patch_call(u32 at, u32 orig, const char *name) {
+    u32 t = hle_lookup("arcexe", name);
+    if (!t || rd8(at) != 0xE8) return -1;
+    u32 to = at + 5 + rd32(at + 1);
+    if (to != orig && (to < THUNK_BASE || to >= THUNK_BASE + MAX_THUNKS * 4)) return -1;
+    if (to != t) { wr32(at + 1, t - at - 5); return 1; }
+    return 0;
+}
 static int over_menu(void) { u32 f = rd32(0x6A4758); return f && rd32(f + 0x64) == 10; }
 static void go_mx(void) {
     s32 x = (s32)rd32(C.r[ECX] + 0x14);
@@ -63,11 +69,10 @@ static void apply(void) {
             if (rd32((u32)at[i]) != (u32)v) { wr32((u32)at[i], (u32)v); changed = 1; }
         }
     }
-    if (thunk_x) {
-        if (call_to(GO_MX, 0x44CCF0)) { wr32(GO_MX + 1, thunk_x - GO_MX - 5); changed = 1; }
-        if (call_to(GO_MY, 0x604E70)) { wr32(GO_MY + 1, thunk_y - GO_MY - 5); changed = 1; }
-        if (!call_to(GO_MX, thunk_x) || !call_to(GO_MY, thunk_y)) emu_log("uifix: game over menu not as expected");
-    }
+    int rx = patch_call(GO_MX, 0x44CCF0, "ui_go_mx");
+    int ry = patch_call(GO_MY, 0x604E70, "ui_go_my");
+    if (rx > 0 || ry > 0) changed = 1;
+    if (rx < 0 || ry < 0) emu_log("uifix: game over menu not as expected");
     if (changed) jit_flush();
 }
 static int uifix_was_over, uifix_looked, uifix_prev = -1;
@@ -131,8 +136,8 @@ void uifix_tick(void) {
     uifix_prev = ch;
 }
 void uifix_init(void) {
-    thunk_x = hle_thunk_addr(hle_register("arcexe", "ui_go_mx", 0, go_mx));
-    thunk_y = hle_thunk_addr(hle_register("arcexe", "ui_go_my", 0, go_my));
+    hle_register("arcexe", "ui_go_mx", 0, go_mx);
+    hle_register("arcexe", "ui_go_my", 0, go_my);
     state_on_load(on_load); apply();
     emu_log("uifix: %dx%d", GW, GH);
 }

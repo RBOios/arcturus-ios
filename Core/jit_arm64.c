@@ -568,7 +568,7 @@ static void on_segv(int sig, siginfo_t *si, void *uc_) {
     if (in_jit && fa >= (u64)M && fa < (u64)M + 0x100010000ull) {
         u32 *h = (u32 *)pc; for (int i = 0; i < 8; i++) C.r[i] = (u32)UC_REG(uc, 19 + i);
         if (h >= cc_base && h < cc_end) for (int i = 0; i < nblk; i++) if (h >= bpool[i].host && h < bpool[i].end) { C.eip = bpool[i].eip; break; }
-        cpu_halt("memory fault at %08x in block", (u32)(fa - (u64)M)); siglongjmp(fault_jmp, 1);
+        cpu_halt("memory fault at %08x in block %08x", (u32)(fa - (u64)M), C.eip); siglongjmp(fault_jmp, 1);
     }
     struct sigaction *o = sig == SIGSEGV ? &old_segv : &old_bus; sigaction(sig, o, NULL);
 }

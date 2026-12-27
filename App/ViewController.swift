@@ -71,6 +71,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     /// Game saves are being exported/imported: input is ignored and the
     /// game stays paused until the folders have been swapped whole.
     private var transferring = false
+    /// When the auto-resume state finished loading (Android v1.3.30):
+    /// an error before the first frame or within 15s is treated as a
+    /// broken auto state and the next launch skips it once.
+    private var autoResumedAt: TimeInterval = 0
+    private var gameShown = false
     /// An interrupted save swap could not be recovered at launch: do
     /// not start the game over a half-replaced Save folder.
     private var saveRecoveryFailed = false
@@ -868,6 +873,14 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         DispatchQueue.main.async { [weak self] in self?.presentMenuSized(alert, animated: true) }
     }
 
+    /// Wait until the emulation thread is really stopped before
+    /// touching save files (Android v1.3.30 emu_wait_paused).
+    private func waitPausedForTransfer() -> String? {
+        guard started else { return nil }
+        return emu_wait_paused(5000) != 0 ? nil
+            : "게임을 멈추지 못했습니다. 잠시 후 다시 시도해 주세요"
+    }
+
     private func beginTransfer() {
         releaseInput()
         transferring = true
@@ -885,8 +898,9 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
             .appendingPathComponent("arcturus_save_\(stamp.string(from: Date())).zip")
         let savesDir = SaveTransfer.gameSaves(documents: documents)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var failure: String?
+            var failure: String? = self?.waitPausedForTransfer()
             do {
+                if failure != nil { throw SaveTransfer.Problem(message: failure!) }
                 _ = try SaveTransfer.export(
                     get: { name in
                         // A file as the game sees it, its own saves too.
@@ -943,8 +957,9 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         let stage = SaveTransfer.importStage(documents: documents)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var count = 0
-            var failure: String?
+            var failure: String? = self?.waitPausedForTransfer()
             do {
+                if failure != nil { throw SaveTransfer.Problem(message: failure!) }
                 count = try SaveTransfer.stage(zip: src, stage: stage)
             } catch let e as SaveTransfer.Problem {
                 failure = e.message
@@ -990,8 +1005,9 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         let cur = SaveTransfer.gameSaves(documents: documents)
         let old = SaveTransfer.importBackup(documents: documents)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var failure: String?
+            var failure: String? = self?.waitPausedForTransfer()
             do {
+                if failure != nil { throw SaveTransfer.Problem(message: failure!) }
                 try SaveTransfer.swap(cur: cur, next: next, old: old)
             } catch let e as SaveTransfer.Problem {
                 failure = e.message
@@ -1316,7 +1332,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         presentMenuSized(sheet, animated: true)
     }
 
-    private func restartGame(saveFirst: Bool) {
+    private func restartGame(saveFirst: Bool, preserveAuto: Bool = false) {
         guard started, !restarting, !transferring else { return }
         restarting = true
         fullMapOpen = false
@@ -1350,9 +1366,11 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 self.restarting = false
                 if saveFirst {
                     self.forceLoadAuto = true
-                } else {
+                } else if !preserveAuto {
                     try? FileManager.default.removeItem(at: auto)
                 }
+                self.autoResumedAt = 0
+                self.gameShown = false
                 self.refreshStatus()
                 self.startGame()
             }
@@ -1380,15 +1398,34 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     /// the skip item additionally makes that one launch start at the
     /// title, for a resume state that fails the same way every time.
     private func showErrorAlert(_ error: String) {
+        let hasAuto = prefs.autoResume
+            && FileManager.default.fileExists(atPath: autoURL.path)
+        // Android v1.3.30: an error right after auto-resume (before
+        // the first frame or within 15s) records the one-launch skip
+        // immediately, so closing, force-quitting or restarting all
+        // escape the crash loop.
+        let autoFault = hasAuto && autoResumedAt != 0
+            && (!gameShown
+                || ProcessInfo.processInfo.systemUptime - autoResumedAt < 15)
+        let autoSkipped = autoFault && prefs.skipNextResume()
+        var message = "게임 실행이 중단되었습니다\n\(error)"
+        if autoSkipped {
+            message += "\n이어하기 오류로 다음 실행은 타이틀부터 시작합니다"
+        }
         let alert = UIAlertController(
-            title: "오류",
-            message: "게임 실행이 중단되었습니다\n\(error)",
-            preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "닫기", style: .default) { [weak self] _ in
-            self?.quitApp(saveFirst: false)
-        })
-        if prefs.autoResume && FileManager.default.fileExists(atPath: autoURL.path) {
-            alert.addAction(UIAlertAction(
+            title: "오류", message: message, preferredStyle: .alert)
+        if autoSkipped {
+            let restart = UIAlertAction(
+                title: "지금 타이틀부터 다시 시작", style: .default) { [weak self] _ in
+                self?.restartGame(saveFirst: false, preserveAuto: true)
+            }
+            alert.addAction(restart)
+            alert.preferredAction = restart
+            alert.addAction(UIAlertAction(title: "닫기", style: .default) { [weak self] _ in
+                self?.quitApp(saveFirst: false)
+            })
+        } else if hasAuto {
+            let skip = UIAlertAction(
                 title: "다음 실행만 타이틀부터 시작하고 닫기", style: .default) { [weak self] _ in
                 guard let self else { return }
                 if self.prefs.skipNextResume() {
@@ -1397,6 +1434,15 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                     self.showOSD("이어하기 설정을 저장할 수 없습니다")
                     self.showErrorAlert(error)
                 }
+            }
+            alert.addAction(skip)
+            alert.preferredAction = skip
+            alert.addAction(UIAlertAction(title: "닫기", style: .default) { [weak self] _ in
+                self?.quitApp(saveFirst: false)
+            })
+        } else {
+            alert.addAction(UIAlertAction(title: "닫기", style: .default) { [weak self] _ in
+                self?.quitApp(saveFirst: false)
             })
         }
         anchorPopover(alert)
@@ -1456,6 +1502,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
 
     private func loadState(slot: Int) {
         guard started else { showOSD("게임이 실행 중이 아니야"); return }
+        autoResumedAt = 0
         let url = slotURL(slot)
         guard FileManager.default.fileExists(atPath: url.path) else {
             showOSD("슬롯 \(slot)이(가) 비어 있습니다")
@@ -1483,6 +1530,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         if let d = (try? FileManager.default.attributesOfItem(atPath: autoURL.path))?[.modificationDate] as? Date,
            best == nil || d > best!.1 { best = (autoURL, d) }
         guard let url = best?.0 else { showOSD("불러올 저장이 없습니다"); return }
+        if url != autoURL { autoResumedAt = 0 }
         stage("ui_request: load newest \(url.lastPathComponent)")
         stateGeneration += 1
         let generation = stateGeneration
@@ -1845,9 +1893,12 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
                 self.forceLoadAuto = false
                 if loadAuto && FileManager.default.fileExists(atPath: self.autoURL.path) {
                     let url = self.autoURL
+                    self.autoResumedAt = ProcessInfo.processInfo.systemUptime
                     self.stateQueue.async {
                         let loaded = emu_state_load(url.path) != 0
                         DispatchQueue.main.async {
+                            self.autoResumedAt = loaded
+                                ? ProcessInfo.processInfo.systemUptime : 0
                             self.showOSD(loaded ? "이어하기" : "이어하기 실패 - 처음부터 시작합니다")
                         }
                     }
@@ -1860,6 +1911,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         if started {
             var fps = 0.0, cpu = 0.0
             emu_perf(&fps, &cpu)
+            if fps > 0 { gameShown = true }
             var text = String(format: "fps %.1f · CPU %.0f%%", fps, cpu * 100)
             let progress = emu_index_progress()
             if progress >= 0 && progress < 100 { text += " · 색인 \(progress)%" }

@@ -44,7 +44,7 @@ void cpu_halt(const char *fmt, ...) {
 }
 
 void mem_fault(u32 addr, int write) {
-    if (!cpu_halted) cpu_halt("memory fault %s %08x", write ? "write" : "read", addr);
+    if (!cpu_halted) cpu_halt("memory fault %s %08x at %08x", write ? "write" : "read", addr, C.eip);
 }
 
 void cpu_init(void) {
