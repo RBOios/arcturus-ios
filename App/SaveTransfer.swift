@@ -22,6 +22,82 @@ enum SaveTransfer {
 
     private static let rec = 100, recNumber = 0x5C
     private static let maxFile = 16 << 20, maxAll = 128 << 20
+    private static let savMinV0 = 0x23D4, srsSize = 220 * 180 * 3
+    private static let maxUnpacked = 32 << 20, arcsMagic = 0x53435241
+    static let isolatedMarker = ".isolated"
+
+    /// Validate an in-game N.sav (CCompFile: 4-byte unpacked size +
+    /// LZSS stream -> "Save" v1..5 or legacy v0) (Android v1.3.30).
+    static func validateSav(_ data: Data, name: String) throws {
+        func le(_ o: Int) -> Int {
+            Int(data[data.startIndex + o]) | Int(data[data.startIndex + o + 1]) << 8
+                | Int(data[data.startIndex + o + 2]) << 16
+                | Int(data[data.startIndex + o + 3]) << 24
+        }
+        guard data.count >= 5 else {
+            throw Problem(message: "세이브 파일 \(name)이(가) 손상되었습니다")
+        }
+        let unpacked = le(0)
+        if unpacked == arcsMagic {
+            throw Problem(message: "앱 빠른 저장 파일(\(name))은 가져올 수 없습니다. 게임 안에서 저장한 Save 폴더를 압축해 주세요")
+        }
+        guard unpacked >= savMinV0, unpacked <= maxUnpacked else {
+            throw Problem(message: "세이브 파일 \(name)의 형식이 올바르지 않습니다")
+        }
+        let bytes = [UInt8](data)
+        var ring = [UInt8](repeating: 0, count: 0x2000)
+        var head = [UInt8](repeating: 0, count: 5)
+        var inPos = 4, outPos = 0
+        while outPos < unpacked {
+            guard inPos < bytes.count else {
+                throw Problem(message: "세이브 파일 \(name)이(가) 손상되었거나 잘려 있습니다")
+            }
+            var flags = Int(bytes[inPos]); inPos += 1
+            for _ in 0..<8 where outPos < unpacked {
+                if flags & 1 != 0 {
+                    guard inPos + 2 <= bytes.count else {
+                        throw Problem(message: "세이브 파일 \(name)이(가) 손상되었거나 잘려 있습니다")
+                    }
+                    let code = Int(bytes[inPos]) | Int(bytes[inPos + 1]) << 8
+                    inPos += 2
+                    let len = (code >> 12) + 2, dist = code & 0x0FFF
+                    guard dist != 0, dist <= outPos else {
+                        throw Problem(message: "세이브 파일 \(name)의 압축 데이터가 손상되었습니다")
+                    }
+                    for _ in 0..<len where outPos < unpacked {
+                        let b = ring[(outPos - dist) & 0x1FFF]
+                        if outPos < 5 { head[outPos] = b }
+                        ring[outPos & 0x1FFF] = b
+                        outPos += 1
+                    }
+                } else {
+                    guard inPos < bytes.count else {
+                        throw Problem(message: "세이브 파일 \(name)이(가) 손상되었거나 잘려 있습니다")
+                    }
+                    let b = bytes[inPos]; inPos += 1
+                    if outPos < 5 { head[outPos] = b }
+                    ring[outPos & 0x1FFF] = b
+                    outPos += 1
+                }
+                flags >>= 1
+            }
+        }
+        var minSize = savMinV0
+        if head[0] == 0x53, head[1] == 0x61, head[2] == 0x76, head[3] == 0x65 {
+            let ver = Int(head[4])
+            guard (1...5).contains(ver) else {
+                throw Problem(message: "지원하지 않는 세이브 버전(\(name))입니다")
+            }
+            if ver > 0 { minSize += 5 + 0x100 }
+            if ver > 1 { minSize += 0x1C + 0x8 }
+            if ver > 2 { minSize += 0x6400 }
+            if ver > 3 { minSize += 0x7D4 }
+            if ver > 4 { minSize += 0x280 }
+        }
+        guard unpacked >= minSize else {
+            throw Problem(message: "세이브 파일 \(name)의 크기가 부족합니다")
+        }
+    }
 
     // MARK: - Paths (Android Prefs.gameSaves/importStage/importBackup)
 
@@ -161,8 +237,11 @@ enum SaveTransfer {
             guard let sav = pick["\(n).sav"], savSize > 0 else {
                 throw Problem(message: "세이브 파일 \(n).sav이(가) 빠져 있습니다")
             }
+            try validateSav(Data(contentsOf: sav), name: "\(n).sav")
             try move(sav, stage.appendingPathComponent("\(n).sav"))
-            if let srs = pick["\(n).srs"] {
+            // A damaged-size thumbnail must not block a valid import.
+            if let srs = pick["\(n).srs"],
+               ((try? fm.attributesOfItem(atPath: srs.path))?[.size] as? Int) == srsSize {
                 try move(srs, stage.appendingPathComponent("\(n).srs"))
             }
         }
@@ -215,6 +294,16 @@ enum SaveTransfer {
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: next.path, isDirectory: &isDir), isDir.boolValue else {
             throw Problem(message: "가져올 세이브가 없습니다")
+        }
+        // Imported folder: mark it so the core never falls back to
+        // Save/ files in the original game folder/zip (v1.3.30). An
+        // undo (next == old) keeps whatever marker state it had.
+        if next.standardizedFileURL != old.standardizedFileURL {
+            let iso = next.appendingPathComponent(isolatedMarker)
+            if !fm.fileExists(atPath: iso.path),
+               !fm.createFile(atPath: iso.path, contents: nil) {
+                throw Problem(message: "세이브 폴더를 격리하지 못했습니다")
+            }
         }
         let tmp = URL(fileURLWithPath: old.path + ".tmp")
         if !fm.fileExists(atPath: cur.path) {
