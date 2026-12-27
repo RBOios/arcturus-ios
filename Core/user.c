@@ -61,8 +61,12 @@ static void move_cursor(s32 x, s32 y, u32 mk) {
     if (x == U.cx && y == U.cy) return;
     U.cx = x; U.cy = y; u32 h = hit_window(x, y, &cx, &cy); if (h) post(h, 0x200, mk, (u32)(cx & 0xffff) | ((u32)cy << 16));
 }
-/* after loading a state: keys that were held when it was saved are released */
-static void user_input_reset(void) { memset(key_tm, 0, sizeof key_tm); rep_vk = 0; for (int k = 1; k < 256; k++) if (U.keys[k] & 0x80) { if (k <= 2) user_input_push(2, k - 1, 0); else user_input_push(0, k, 0); } }
+/* after loading a state: keys that were held when it was saved are released. Presses still waiting in the queue were meant
+   for the screen that has just been replaced (F5 pressed right before loading opened the area map of the loaded game). */
+static void user_input_reset(void) {
+    pthread_mutex_lock(&in_mx); int n = 0; for (int i = 0; i < inq_n; i++) if (inq[i].type != 0 && inq[i].type != 2) inq[n++] = inq[i]; inq_n = n; pthread_mutex_unlock(&in_mx);
+    memset(key_tm, 0, sizeof key_tm); rep_vk = 0; for (int k = 1; k < 256; k++) if (U.keys[k] & 0x80) { if (k <= 2) user_input_push(2, k - 1, 0); else user_input_push(0, k, 0); }
+}
 void user_pump_input(void) {
     InEv ev[256], keep[256]; int n, nk = 0; double now = vtime_msf();
     pthread_mutex_lock(&in_mx); n = inq_n; memcpy(ev, inq, n * sizeof(InEv)); inq_n = 0; pthread_mutex_unlock(&in_mx);

@@ -26,19 +26,6 @@ static int speech_span(const SpeechConfig *c, int width, int y, int bottom, int 
     }
     return best - 16;
 }
-/* 1.3.28: at 100% the dialogue is redrawn only when a letter actually
-   overlaps a control box; otherwise the game's own dialogue box is left
-   exactly as drawn. No boxes (pad hidden, or the original-box setting
-   passing none) never overlaps. */
-static int speech_overlaps(const SpeechLetter *g, int n, const SpeechConfig *c) {
-    for (int i = 0; i < n; i++)
-        for (int k = 0; k < c->count; k++) {
-            const int *b = c->boxes[k];
-            if (g[i].x < b[2] && g[i].x + g[i].cols > b[0] &&
-                g[i].y < b[3] && g[i].y + 18 > b[1]) return 1;
-        }
-    return 0;
-}
 static int speech_fit(const SpeechLetter *g, int n, SpeechPoint *pos, int width, int height,
                       const SpeechConfig *c, int *top) {
     if (n <= 0 || n > SPEECH_LIMIT || c->percent < 100 || c->percent > 150 ||
@@ -47,7 +34,18 @@ static int speech_fit(const SpeechLetter *g, int n, SpeechPoint *pos, int width,
         if (g[i].cols < 1 || g[i].cols > 18 || g[i].x < 0 || g[i].x >= width) return 0;
         if (i && (g[i].y < g[i-1].y || (g[i].y == g[i-1].y && g[i].x < g[i-1].x))) return 0;
     }
-    for (int pct = c->percent; pct >= 100; pct -= 5) {   /* 1.3.28: shrinking may reach 100 */
+    /* At original size keep the artwork unless a control covers text. */
+    if (c->percent == 100) {
+        int hit = 0;
+        for (int i = 0; i < n && !hit; i++)
+            for (int k = 0; k < c->count; k++) {
+                const int *b = c->boxes[k];
+                if (g[i].x < b[2] && g[i].x + g[i].cols > b[0] &&
+                    g[i].y < b[3] && g[i].y + 18 > b[1]) { hit = 1; break; }
+            }
+        if (!hit) return 0;
+    }
+    for (int pct = c->percent; pct > 100 || (pct == 100 && c->percent == 100); pct -= 5) {
         int step = (21 * pct + 50) / 100;
         int size = (18 * pct + 99) / 100;
         int first = height - 115;

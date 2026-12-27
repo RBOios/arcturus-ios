@@ -105,8 +105,8 @@ void emu_service_pause(void) {
 extern void hle_init(void);
 static void *thread_fn(void *arg) {
     (void)arg; vtime_set(1000);
-    extern void talk_service(void); extern void cheat_service(void);
-    while (!emu_quit && !cpu_halted) { cpu_exec(); talk_service(); cheat_service(); if (emu_pause_req && !state_pending()) emu_service_pause(); }
+    extern void talk_service(void), cheat_service(void); talk_service(); cheat_service();
+    while (!emu_quit && !cpu_halted) { cpu_exec(); talk_service(); if (emu_pause_req && !state_pending()) emu_service_pause(); talk_service(); cheat_service(); }
     emu_log("emulation thread end: %s", cpu_halted ? cpu_halt_msg : "quit");
     if (fecb && fecb->on_exit) fecb->on_exit(fecb->ud); return NULL;
 }

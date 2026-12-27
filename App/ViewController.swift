@@ -30,6 +30,12 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
     private var topBar: UIStackView?
     private let audio = AudioOutput()
     private var timer: Timer?
+    /// 1.3.29 auto trap prompt (Android GameActivity watch loop): a
+    /// certainly-trapped status (3) held for 4 ticks of 0.25s opens
+    /// the 끼임 탈출 confirm by itself, once until back on safe ground.
+    private var trapTimer: Timer?
+    private var trapStreak = 0
+    private var trapPrompted = false
     /// tick() runs every 0.5s; count ticks so [perf] hits the log file
     /// every 5s, plus early when fps swings hard (scene changes).
     private var perfLogTicks = 0
@@ -224,6 +230,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         }
         glView.onFirstFrame = { [weak self] in self?.hideStartupHint() }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.tick() }
+        trapTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.trapTick() }
 
         NotificationCenter.default.addObserver(self, selector: #selector(willResignActive),
                                                name: UIApplication.willResignActiveNotification, object: nil)
@@ -1023,7 +1030,7 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         let unstuck = started ? Int(emu_unstuck_status()) : 0
         let unstuckAction = UIAlertAction(
             title: unstuck <= 0 ? "끼임 탈출 (필드에서만)"
-                : unstuck == 2 ? "끼임 탈출 (갇힘 감지)" : "끼임 탈출",
+                : unstuck >= 2 ? "끼임 탈출 (갇힘 감지)" : "끼임 탈출",
             style: .default) { [weak self] _ in
             self?.confirmUnstuck(status: unstuck)
         }
@@ -1100,26 +1107,64 @@ final class ViewController: UIViewController, UIDocumentPickerDelegate {
         presentMenuSized(UINavigationController(rootViewController: vc), animated: true)
     }
 
-    /// 1.3.28 끼임 탈출 confirm (Android UnstuckPage): the move is the
+    /// 1.3.29 끼임 탈출 watch: free movement only, status 3 (certainly
+    /// trapped in the void / off the map / deep in a wall) for about a
+    /// second opens the confirm without the menu. Dismissing it with
+    /// 나중에 does not re-open until the party is back on safe ground
+    /// (status 1) and trapped again.
+    private func trapTick() {
+        guard started, !userPaused, !quitting, !restarting, !transferring,
+              !fullMapOpen, !journalOpen, !vpad.isEditing,
+              presentedViewController == nil, emu_exited() == 0 else {
+            trapStreak = 0
+            return
+        }
+        let ust = Int(emu_unstuck_status())
+        if ust == 3 {
+            if !trapPrompted {
+                trapStreak += 1
+                if trapStreak >= 4 {
+                    trapPrompted = true
+                    trapStreak = 0
+                    releaseInput()
+                    emu_set_pause(1)
+                    confirmUnstuck(status: ust, auto: true)
+                }
+            }
+        } else {
+            trapStreak = 0
+            if ust == 1 { trapPrompted = false }
+        }
+    }
+
+    /// 끼임 탈출 confirm (Android UnstuckPage): the move is the
     /// preferred action only when stuck was detected; otherwise 취소
-    /// is the default, so a stray tap cannot teleport the party.
-    private func confirmUnstuck(status: Int) {
+    /// is the default, so a stray tap cannot teleport the party. The
+    /// auto prompt pauses the game under it and calls the dismiss
+    /// action 나중에 instead of 취소.
+    private func confirmUnstuck(status: Int, auto: Bool = false) {
         let alert = UIAlertController(
             title: "끼임 탈출",
-            message: (status == 2
+            message: (status >= 2
                 ? "이동할 수 없는 구역에 갇혀 있습니다."
                 : "벽이나 지형에 끼였을 때 가까운 안전한 길로 옮깁니다.")
                 + "\n현재 지도의 가까운 입구 근처 길로 이동할까요?",
             preferredStyle: .alert)
         let move = UIAlertAction(title: "안전한 길로 이동", style: .default) { [weak self] _ in
+            guard let self else { return }
             let r = emu_request_unstuck()
-            self?.showOSD(r > 0 ? "가까운 안전한 길로 이동했습니다"
+            self.trapPrompted = false
+            self.trapStreak = 0
+            if auto { self.updatePause() }
+            self.showOSD(r > 0 ? "가까운 안전한 길로 이동했습니다"
                                 : "지금은 이동할 수 없습니다")
         }
-        let cancel = UIAlertAction(title: "취소", style: .cancel)
+        let cancel = UIAlertAction(title: auto ? "나중에" : "취소", style: .cancel) { [weak self] _ in
+            if auto { self?.updatePause() }
+        }
         alert.addAction(move)
         alert.addAction(cancel)
-        if status == 2 { alert.preferredAction = move }
+        if status >= 2 { alert.preferredAction = move }
         anchorPopover(alert)
         DispatchQueue.main.async { [weak self] in
             self?.presentMenuSized(alert, animated: true)

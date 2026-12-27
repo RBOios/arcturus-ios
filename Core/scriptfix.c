@@ -1,153 +1,106 @@
-/* Script engine guards and world-map data fixes, ported from Android v1.3.28
-   (see android-port-v1328/NATIVE_ANALYSIS.md §3).  Four HLE hooks keep a script that
-   runs an endif without an if, or looks at / speaks through nobody, from stopping the
-   game; the world-map point table in RAM is corrected on init and after every state
-   load (the file-side correction lives with the pak routing).  Hooks are only installed
-   when the guest code is exactly what we expect, or already points at a thunk. */
+/* The game's script reader (0x5B375D) keeps, per running section, a deque of how its open "if"s came out: "if" and "elseif" put
+   one on, "endif" takes one off, "else" and "elseif" look at the top one. What comes after a "choose" is found again by name,
+   and when two sections overlap (a way out that speaks by itself, and the praying machine beside it in Tynie) the rest of the
+   chosen part runs with another section's deque: the next "endif" then takes from an empty one and reads address 0. The game
+   dies there. With nothing on it, an "endif" has nothing to close, and an "else" can only come after a part that was done. */
+/* "see2 A B" turns A towards B. That A is there is looked at, that B is there is not: with someone missing from the party the place of
+   nobody is read (Dorm, second chapter). A then stays as it stands. */
 #include "emu.h"
+#include "api.h"
 #include "state.h"
 
-/* ---- handlers --------------------------------------------------------- */
-/* this = ECX; an empty if-stack (+0xC == +0x1C) yields the sentinel instead of the top */
-static void script_top(void) {
-    u32 self = C.r[ECX];
-    if (gok(self, 0x20) && rd32(self + 0xC) == rd32(self + 0x1C)) hle_ret(0x6670C0u);
-    else hle_continue(0x5B26E0u);
+#define TOP_FN 0x5B26E0u        /* thiscall: the address of the top one */
+#define POP_FN 0x4A0E60u        /* thiscall: takes it off */
+static const u32 TOP_AT[2] = { 0x5B3B4Fu, 0x5B3CCBu };      /* else, elseif */
+static const u32 POP_AT[2] = { 0x5B3E8Bu, 0x5B416Eu };      /* elseif, endif */
+#define NOT_ZERO 0x6670C0u      /* "endi": any int that is not 0 */
+
+static int none(u32 dq) { return rd32(dq + 0x0C) == rd32(dq + 0x1C); }       /* first and one past the last */
+static void h_top(void) { if (none(C.r[ECX])) hle_ret(NOT_ZERO); else hle_continue(TOP_FN); }
+static void h_pop(void) { if (none(C.r[ECX])) { emu_log("script: endif without an if, let be"); hle_ret(0); } else hle_continue(POP_FN); }
+
+static void lead(u32 at, u32 orig, const char *name) {
+    u32 t = hle_lookup("arcexe", name), to = at + 5 + rd32(at + 1);      /* a loaded state may have moved our address */
+    if (!t || rd8(at) != 0xE8 || (to != orig && (to < THUNK_BASE || to >= THUNK_BASE + MAX_THUNKS * 4))) { emu_log("script: %s: game code not as expected, left alone", name); return; }
+    if (to != t) { wr32(at + 1, t - at - 5); jit_flush(); }
 }
-static void script_pop(void) {
-    u32 self = C.r[ECX];
-    if (gok(self, 0x20) && rd32(self + 0xC) == rd32(self + 0x1C)) {
-        emu_log("script: endif without an if, let be");
-        hle_ret(0);
-    } else hle_continue(0x4A0E60u);
+/* in the people's message 6 (0x5AA909), "mov eax, [ebp-8]; mov ecx, [ebp-40h]": who is to be looked at, and who looks */
+#define SEE_AT   0x5AAAEFu
+#define SEE_SKIP 0x5AAB3Du
+static const u8 SEE_WAS[6] = { 0x8B, 0x45, 0xF8, 0x8B, 0x4D, 0xC0 };
+static void h_see(void) {
+    u32 to = rd32(C.r[EBP] - 8); C.r[ECX] = rd32(C.r[EBP] - 0x40);
+    if (to) { hle_ret(to); return; }
+    emu_log("script: nobody there to look at"); C.r[ESP] += 4; hle_continue(SEE_SKIP);
 }
-/* inline hook replacing mov ebx,[ebp-8]; mov ecx,[ebp-0x40] */
-static void script_see(void) {
-    u32 ebx = gok(C.r[EBP] - 8, 4) ? rd32(C.r[EBP] - 8) : 0;
-    C.r[EBX] = ebx;
-    C.r[ECX] = gok(C.r[EBP] - 0x40, 4) ? rd32(C.r[EBP] - 0x40) : 0;
-    if (ebx) { hle_ret(ebx); return; }
-    emu_log("script: nobody there to look at");
-    C.r[ESP] += 4;                          /* drop the return address, we jump past the block */
-    hle_continue(0x5AAB3Du);
+static void see(void) {
+    u32 t = hle_lookup("arcexe", "script_see"); int own = rd8(SEE_AT) == 0xE8 && rd8(SEE_AT + 5) == 0x90, was = 1;
+    for (int i = 0; i < 6; i++) if (rd8(SEE_AT + i) != SEE_WAS[i]) was = 0;
+    if (!t || (!was && !own)) { emu_log("script: script_see: game code not as expected, left alone"); return; }
+    if (!own || rd32(SEE_AT + 1) != t - SEE_AT - 5) { wr8(SEE_AT, 0xE8); wr32(SEE_AT + 1, t - SEE_AT - 5); wr8(SEE_AT + 5, 0x90); jit_flush(); }
 }
-static u32 first_speaker(void) {
-    int n = (int)rd32(0x92C954u);
-    if (n > 8) n = 8;
-    for (int i = 0; i < n; i++) {
-        u32 id = rd32(0x92C8BCu + 4 * (u32)i);
-        if (id >= 64) continue;
-        u32 ch = 0x91C83Cu + id * 0x804u;
-        if (!gok(ch, 0x6F8)) continue;
-        u32 v = rd32(ch + 0x6F4);
-        if (v) return v;
-    }
-    u32 last = 0;
-    for (int i = 0; i < 6; i++) {
-        u32 v = rd32(0x93018Cu + (u32)i * 0xC8u);
-        last = v;
-        if (v) return v;
-    }
-    return last;                            /* may still be 0 */
-}
-/* inline hook replacing mov [ebp-0x4E4],eax */
-static void script_say(void) {
-    u32 ebx = C.r[EAX];
-    if (!ebx) {
-        ebx = first_speaker();
+/* a battle's "say A ..." (0x5B0AA2) with A not among the four who fight: the reader leaves without going on to the next line and comes back
+   to this one for ever. With Sizz fifth in the party the battle in the subway of Eden stood still. The words name who speaks, so whoever
+   does fight says them. Here is "mov [ebp-4E4h], eax", with who was found */
+#define SAY_AT   0x5B0B55u
+#define SAY_KEEP 0x4E4u
+static const u8 SAY_WAS[6] = { 0x89, 0x85, 0x1C, 0xFB, 0xFF, 0xFF };
+static void h_say(void) {
+    u32 who = C.r[EAX];
+    if (!who) {
+        for (u32 i = 0, n = rd32(0x92C954); i < n && i < 8 && !who; i++) { u32 c = rd32(0x92C8BC + 4 * i); if (c < 64) who = rd32(0x91C4E0 + c * 0x804 + 0xA50); }
+        for (u32 i = 0; i < 6 && !who; i++) who = rd32(0x91C4E0 + 0x13CAC + i * 0xC8);
         emu_log("script: the one to speak is not in this battle");
     }
-    C.r[EBX] = ebx;
-    if (gok(C.r[EBP] - 0x4E4, 4)) wr32(C.r[EBP] - 0x4E4, ebx);
-    hle_ret(ebx);
+    wr32(C.r[EBP] - SAY_KEEP, who); hle_ret(who);
 }
-
-/* ---- hook installation ------------------------------------------------- */
-static void hook_call(u32 site, u32 expected, const char *name) {
-    u32 thunk = hle_lookup("arcexe", name);
-    if (!thunk || !gok(site, 5)) { emu_log("script: %s: game code not as expected, left alone", name); return; }
-    u32 target = site + 5 + rd32(site + 1);
-    if (rd8(site) != 0xE8 || (target != expected && !(target >= THUNK_BASE && target < THUNK_BASE + MAX_THUNKS * 4))) {
-        emu_log("script: %s: game code not as expected, left alone", name);
-        return;
-    }
-    if (target == thunk) return;
-    wr32(site + 1, thunk - site - 5);
-    jit_flush();
+static void say(void) {
+    u32 t = hle_lookup("arcexe", "script_say"); int own = rd8(SAY_AT) == 0xE8 && rd8(SAY_AT + 5) == 0x90, was = 1;
+    for (int i = 0; i < 6; i++) if (rd8(SAY_AT + i) != SAY_WAS[i]) was = 0;
+    if (!t || (!was && !own)) { emu_log("script: script_say: game code not as expected, left alone"); return; }
+    if (!own || rd32(SAY_AT + 1) != t - SAY_AT - 5) { wr8(SAY_AT, 0xE8); wr32(SAY_AT + 1, t - SAY_AT - 5); wr8(SAY_AT + 5, 0x90); jit_flush(); }
 }
-/* replace 6 original bytes with call thunk; nop (a loaded state may hold our own hook,
-   possibly at a thunk address from a previous run) */
-static void hook_inline(u32 site, const u8 orig[6], const char *name) {
-    u32 thunk = hle_lookup("arcexe", name);
-    if (!thunk || !gok(site, 6)) { emu_log("script: %s: game code not as expected, left alone", name); return; }
-    int is_orig = 1;
-    for (int i = 0; i < 6; i++) if (rd8(site + (u32)i) != orig[i]) is_orig = 0;
-    if (!is_orig) {
-        u32 target = site + 5 + rd32(site + 1);         /* call at site, 5 bytes, then nop */
-        if (rd8(site) != 0xE8 || rd8(site + 5) != 0x90 ||
-            !(target >= THUNK_BASE && target < THUNK_BASE + MAX_THUNKS * 4)) {
-            emu_log("script: %s: game code not as expected, left alone", name);
-            return;
-        }
-        if (target == thunk) return;
-    }
-    wr8(site, 0xE8);
-    wr32(site + 1, thunk - site - 5);
-    wr8(site + 5, 0x90);
-    jit_flush();
-}
-
-/* ---- world-map point table in RAM -------------------------------------- */
-static int read_name(u32 p, u32 len, char out[64]) {
-    if (len >= 0x40) return 0;
-    if (!len) { out[0] = 0; return 1; }
-    if (!gok(p, len)) return 0;
-    for (u32 i = 0; i < len; i++) out[i] = (char)rd8(p + i);
-    out[len] = 0;
-    return 1;
+/* Repair already-parsed worldmap entries in guest RAM when loading an older save state or non-261208 archive (0x934EEC count, 0x9353A8 stride 0x5C). */
+#define WM_CNT  0x934EECu
+#define WM_BASE 0x9353A8u
+#define WM_STEP 0x5Cu
+static u32 wm_checked_cnt;
+static int wm_str(u32 a, char *out, int cap) {
+    if (!gok(a, 16)) return 0;
+    u32 p = rd32(a + 4), len = rd32(a + 8);
+    if (!len || len >= (u32)cap || !gok(p, len)) return 0;
+    memcpy(out, M + p, len); out[len] = 0; return 1;
 }
 static void fix_worldmap_ram(void) {
-    int count = (int)rd32(0x934EECu);
-    if (count < 1 || count > 0x200) return;
-    for (int i = 0; i < count; i++) {
-        u32 e = 0x9353A0u + (u32)i * 0x5Cu;
-        if (!gok(e, 0x38)) continue;
-        char name1[64], name2[64];
-        if (!read_name(rd32(e + 0xC), rd32(e + 0x10), name1)) continue;
-        u32 p2 = rd32(e + 0x24);
-        if (!read_name(p2, rd32(e + 0x28), name2)) continue;
-        s32 x = (s32)rd32(e + 0x30), y = (s32)rd32(e + 0x34);
-        if ((!strcmp(name1, "lachfield03") || !strcmp(name1, "2_lachfield03")) && x == 679 && y == -42) {
-            wr32(e + 0x30, 376); wr32(e + 0x34, (u32)-41);
-        } else if ((!strcmp(name1, "merhemfield02-2") || !strcmp(name1, "2_merhemfield02-2")) && x == -3946 && y == 352) {
-            wr32(e + 0x30, (u32)-394);
-        } else if (!strcmp(name1, "final_field04") && !strcmp(name2, "merhem_field01_final") &&
-                   rd32(e + 0x2C) >= 0x16 && gok(p2 - 1, 1) && rd8(p2 - 1) == 0 && gok(p2, 0x17)) {
-            const char *s = "2_merhem_field01_final";    /* 22 chars, in place */
-            for (int k = 0; k < 22; k++) wr8(p2 + (u32)k, (u8)s[k]);
-            wr8(p2 + 22, 0);
-            wr32(e + 0x28, 0x16);
+    u32 n = rd32(WM_CNT);
+    if (!n || n > 512) return;
+    wm_checked_cnt = n;
+    for (u32 i = 0; i < n; i++) {
+        u32 e = WM_BASE + i * WM_STEP;
+        char wp[64] = "", mn[64] = "";
+        if (!wm_str(e, wp, sizeof wp) || !wm_str(e + 0x18, mn, sizeof mn)) continue;
+        s32 x = (s32)rd32(e + 0x28), z = (s32)rd32(e + 0x2C);
+        if ((!strcmp(wp, "lachfield03") || !strcmp(wp, "2_lachfield03")) && x == 679 && z == -42) {
+            wr32(e + 0x28, 376u); wr32(e + 0x2C, (u32)-41);
+            emu_log("script: worldmap RAM %s (679,-42) -> (376,-41)", wp);
+        } else if ((!strcmp(wp, "merhemfield02-2") || !strcmp(wp, "2_merhemfield02-2")) && x == -3946 && z == 352) {
+            wr32(e + 0x28, (u32)-394);
+            emu_log("script: worldmap RAM %s (-3946,352) -> (-394,352)", wp);
+        } else if (!strcmp(wp, "final_field04") && !strcmp(mn, "merhem_field01_final")) {
+            u32 p = rd32(e + 0x18 + 4), cap = rd32(e + 0x18 + 12);
+            if (cap >= 22 && p > 0x10000 && gok(p - 1, 24) && rd8(p - 1) == 0) {
+                memcpy(M + p, "2_merhem_field01_final", 23);
+                wr32(e + 0x18 + 8, 22);
+                emu_log("script: worldmap RAM final_field04 -> 2_merhem_field01_final");
+            }
         }
     }
 }
-
-static void scriptfix_apply(void) {
+void scriptfix_tick(void) {
     if (!M) return;
-    hook_call(0x5B3B4Fu, 0x5B26E0u, "script_top");
-    hook_call(0x5B3CCBu, 0x5B26E0u, "script_top");
-    hook_call(0x5B3E8Bu, 0x4A0E60u, "script_pop");
-    hook_call(0x5B416Eu, 0x4A0E60u, "script_pop");
-    static const u8 see_orig[6] = { 0x8B, 0x45, 0xF8, 0x8B, 0x4D, 0xC0 };
-    static const u8 say_orig[6] = { 0x89, 0x85, 0x1C, 0xFB, 0xFF, 0xFF };
-    hook_inline(0x5AAAEFu, see_orig, "script_see");
-    hook_inline(0x5B0B55u, say_orig, "script_say");
-    fix_worldmap_ram();
+    u32 n = rd32(WM_CNT);
+    if (n && n <= 512 && n != wm_checked_cnt) fix_worldmap_ram();
 }
-void scriptfix_init(void) {
-    hle_register("arcexe", "script_top", 0, script_top);
-    hle_register("arcexe", "script_pop", 0, script_pop);
-    hle_register("arcexe", "script_see", 0, script_see);
-    hle_register("arcexe", "script_say", 0, script_say);
-    state_on_load(scriptfix_apply);
-    scriptfix_apply();
-}
+static void on_load(void) {
+    wm_checked_cnt = 0; see(); say(); fix_worldmap_ram(); for (int i = 0; i < 2; i++) { lead(TOP_AT[i], TOP_FN, "script_top"); lead(POP_AT[i], POP_FN, "script_pop"); } }
+void scriptfix_init(void) { hle_register("arcexe", "script_top", 0, h_top); hle_register("arcexe", "script_pop", 0, h_pop); hle_register("arcexe", "script_see", 0, h_see); hle_register("arcexe", "script_say", 0, h_say); state_on_load(on_load); on_load(); }

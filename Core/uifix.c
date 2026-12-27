@@ -70,51 +70,65 @@ static void apply(void) {
     }
     if (changed) jit_flush();
 }
-static void on_load(void) { apply(); }
+static int uifix_was_over, uifix_looked, uifix_prev = -1;
+extern volatile int uifix_request;
+static void on_load(void) { uifix_was_over = uifix_looked = 0; uifix_prev = -1; uifix_request = 0; apply(); }
 
-/* "마지막 장소로" on the game over menu goes back to the save last saved or loaded in the game ([LAST], a row of
-   save/index.sav: a row count, then 100-byte rows whose +0x5c is the save number); with none (someone who only
-   used the app's saves) it does nothing. On entering the menu the newest save file in the game is taken instead,
-   and with no such file the app is asked to load its own newest save. */
+/* "마지막 장소로" on the game over menu goes back to the save slot last saved or loaded in the game ([LAST]); with none
+   (someone who only used the app's saves) it does nothing. Then it takes the newest save file in the game, and with no
+   such file the app is asked to load its own newest save. */
 #define LAST 0x930178u
 volatile int uifix_request;
-static int newest_index_row(void) {
+/* LAST is the zero-based row in index.sav, not the numeric filename.
+   Keep a valid in-game selection. Recover stale rows from old quick saves. */
+static u32 save_le32(const u8 *p) {
+    return p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24);
+}
+static int game_save_row(u32 current) {
     extern s64 host_mtime(const char *);
-    VFile *v = vfs_open("save/index.sav"); if (!v) return -1;
-    u32 size = vfs_size(v), count = 0;
-    if (size < 4 || vfs_read(v, 0, &count, 4) != 4 || count > 10000) { vfs_close(v); return -1; }
-    s32 cur = (s32)rd32(LAST);
-    int best = -1; s64 bt = -2;
-    for (u32 row = 0; row < count; row++) {
-        u32 off = 4 + row * 100, no = 0;
-        if (off + 100 > size) break;
-        if ((s32)row == cur) continue;
-        if (vfs_read(v, off + 0x5c, &no, 4) != 4 || no > 999999999u) continue;
-        char rel[64], hp[1400]; u32 sz = 0;
-        snprintf(rel, sizeof rel, "save/%u.sav", no);
-        if (vfs_stat(rel, &sz) != 1 || !sz) continue;
-        snprintf(hp, sizeof hp, "%s/files/%s", cfg.save_dir, rel);
-        s64 t = host_mtime(hp);
-        if (t > bt) { bt = t; best = (int)row; }
+    VFile *idx = vfs_open("save/index.sav");
+    if (!idx) return -1;
+    u8 hdr[4], rec[100];
+    int best = -1;
+    s64 best_time = -2;
+    if (vfs_read(idx, 0, hdr, 4) != 4) goto done;
+    u32 count = save_le32(hdr);
+    if (count > 10000 || vfs_size(idx) < 4 + count * 100) goto done;
+    for (u32 i=0; i<count; ++i) {
+        if (vfs_read(idx, 4 + i*100, rec, sizeof rec) != sizeof rec) { best=-1; break; }
+        u32 id = save_le32(rec+0x5c);
+        if (id > 999999999u) continue;
+        char rel[64], path[1400];
+        snprintf(rel, sizeof rel, "save/%u.sav", id);
+        u32 size = 0;
+        if (vfs_stat(rel, &size) != 1 || !size) continue;
+        if (i == current) { best=(int)i; break; }
+        snprintf(path, sizeof path, "%s/files/%s", cfg.save_dir, rel);
+        s64 t = host_mtime(path);
+        if (best < 0 || t > best_time) { best=(int)i; best_time=t; }
     }
-    vfs_close(v);
+done:
+    vfs_close(idx);
     return best;
 }
 void uifix_tick(void) {
-    static int was_over, looked, prev = -1;
     int over = over_menu();
-    if (!over) { was_over = looked = 0; prev = -1; return; }
-    if (!was_over) { was_over = 1; looked = 0; prev = -1; }
-    if (!looked) {
-        looked = 1;
-        int row = newest_index_row();
-        if (row >= 0 && row != (s32)rd32(LAST)) { wr32(LAST, (u32)row); emu_log("uifix: last place row %d", row); }
+    if (!over) { uifix_was_over = uifix_looked = 0; uifix_prev = -1; return; }
+    if (!uifix_was_over) { uifix_was_over = 1; uifix_looked = 0; uifix_prev = -1; }
+    if (!uifix_looked) {
+        uifix_looked = 1;
+        u32 previous = rd32(LAST);
+        int row = game_save_row(previous);
+        if ((u32)row != previous) {
+            wr32(LAST, (u32)row);
+            emu_log("uifix: last place row %d", row);
+        }
     }
-    if ((s32)rd32(LAST) != -1) return;
+    if (rd32(LAST) != 0xffffffffu) return;
     u32 m = rd32(rd32(0x6A4758) + 0xb54); if (!m) return;
     int ch = (s32)rd32(m + 0x65c);
-    if (ch == 0 && prev != 0) { uifix_request = 1; emu_log("uifix: no last place, asking the app"); }
-    prev = ch;
+    if (ch == 0 && uifix_prev != 0) { uifix_request = 1; emu_log("uifix: no last place, asking the app"); }
+    uifix_prev = ch;
 }
 void uifix_init(void) {
     thunk_x = hle_thunk_addr(hle_register("arcexe", "ui_go_mx", 0, go_mx));

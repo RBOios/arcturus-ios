@@ -31,10 +31,13 @@ static int sidx(u32 ifc) { if (ifc < D.objs || ifc >= D.objs + MAX_SURF * 32) re
 static u32 sobj(int i) { return D.objs + (u32)i * 32; }
 static void put_fmt(u32 p, const Fmt *f) { memset(M + p, 0, 32); wr32(p, 32); wr32(p + 4, f->flags); wr32(p + 12, f->bpp); wr32(p + 16, f->r); wr32(p + 20, f->g); wr32(p + 24, f->b); wr32(p + 28, f->a); }
 static void get_fmt(u32 p, Fmt *f) { f->flags = rd32(p + 4); f->bpp = rd32(p + 12); f->r = rd32(p + 16); f->g = rd32(p + 20); f->b = rd32(p + 24); f->a = f->flags & 1 ? rd32(p + 28) : 0; }
+/* -1 when the surface cannot be made. A picture that is missing from the game's data leaves its size unset, so sizes no card
+   ever offered do arrive here (red240.bmp on the way to Sizz's mind, chapter 3): Windows answers with an error and the game goes on. */
 static int new_surf(u32 w, u32 h, const Fmt *f, u32 caps) {
-    int i = -1; for (int k = 0; k < MAX_SURF; k++) { int j = (D.hint + k) % MAX_SURF; if (!D.s[j].used) { i = j; break; } } if (i < 0) { cpu_halt("out of surfaces"); return -1; }
+    if (!w || !h || w > 4096 || h > 4096) { emu_log("surface %ux%u refused", w, h); return -1; }
+    int i = -1; for (int k = 0; k < MAX_SURF; k++) { int j = (D.hint + k) % MAX_SURF; if (!D.s[j].used) { i = j; break; } } if (i < 0) { emu_log("out of surfaces"); return -1; }
     D.hint = (i + 1) % MAX_SURF; Surf *s = &D.s[i]; memset(s, 0, sizeof *s); s->used = 1; s->refs = 1; s->w = w; s->h = h; s->f = *f; s->caps = caps; s->pitch = (w * f->bpp / 8 + 7) & ~7u; s->back = s->zbuf = s->front = -1;
-    if (!(caps & 0x20000)) { s->bits = gheap_alloc(s->pitch * h, 1); if (!s->bits) { cpu_halt("out of memory for surfaces"); return -1; } }
+    if (!(caps & 0x20000)) { s->bits = gheap_alloc(s->pitch * h, 1); if (!s->bits) { s->used = 0; emu_log("out of memory for surface %ux%u", w, h); return -1; } }
     u32 o = sobj(i); wr32(o, D.vt_s4); wr32(o + 4, (u32)i); wr32(o + 16, D.vt_t2); wr32(o + 20, (u32)i); gfx_tex_dirty(i); return i;
 }
 static void free_surf(int i) { Surf *s = &D.s[i]; if (s->bits) gheap_free(s->bits); gfx_tex_free(i); for (int k = 0; k < 8; k++) if (D.tex[k] == i + 1) { D.tex[k] = 0; gs_dirty = 1; } if (D.primary == i) D.primary = -1; if (D.target == i) D.target = -1; s->used = 0; }
@@ -180,12 +183,12 @@ static void put_desc(int i, u32 p) {
 static void c_CreateSurface(void) {
     u32 d = ARG(1), fl_ = rd32(d + 4), caps = fl_ & 1 ? rd32(d + 104) : 0x40; u32 w = fl_ & 4 ? rd32(d + 12) : (u32)GW, h = fl_ & 2 ? rd32(d + 8) : (u32)GH; Fmt f = F565;
     if (caps & 0x200) {
-        int p = new_surf((u32)GW, (u32)GH, &F565, 0x200 | 0x4000 | 0x10000000 | (caps & 0x2018)); if (p < 0) return; D.primary = p;
-        if (fl_ & 0x20 && rd32(d + 20)) { int b = new_surf((u32)GW, (u32)GH, &F565, 4 | 0x18 | 0x2000 | 0x4000 | 0x10000000); D.s[p].back = b; D.s[b].front = p; }
+        int p = new_surf((u32)GW, (u32)GH, &F565, 0x200 | 0x4000 | 0x10000000 | (caps & 0x2018)); if (p < 0) { cpu_halt("out of memory for surfaces"); return; } D.primary = p;
+        if (fl_ & 0x20 && rd32(d + 20)) { int b = new_surf((u32)GW, (u32)GH, &F565, 4 | 0x18 | 0x2000 | 0x4000 | 0x10000000); if (b < 0) { cpu_halt("out of memory for surfaces"); return; } D.s[p].back = b; D.s[b].front = p; }
         emu_log("primary surface %dx%d (game %ux%u), %u back buffers", GW, GH, rd32(0x6996F4), rd32(0x6996F8), fl_ & 0x20 ? rd32(d + 20) : 0); wr32(ARG(2), sobj(p)); hle_ret(0); return;
     }
     if (caps & 0x20000) f = FZ16; else if (fl_ & 0x1000) { get_fmt(d + 72, &f); if (f.bpp != 16 && f.bpp != 32) { emu_log("CreateSurface: %u bit %x", f.bpp, f.flags); hle_ret(0x88760091u); return; } }
-    int i = new_surf(w, h, &f, caps); if (i < 0) return; if (fl_ & 0x10000) { D.s[i].ck_on = 1; D.s[i].ck_lo = rd32(d + 64); D.s[i].ck_hi = rd32(d + 68); }
+    int i = new_surf(w, h, &f, caps); if (i < 0) { hle_ret(0x8876017Cu); return; } if (fl_ & 0x10000) { D.s[i].ck_on = 1; D.s[i].ck_lo = rd32(d + 64); D.s[i].ck_hi = rd32(d + 68); }
     wr32(ARG(2), sobj(i)); hle_ret(0);
 }
 static void c_EnumDisplayModes(void) { u32 cb = ARG(4), cx = ARG(3), p = gheap_alloc(124, 1); wr32(p, 124); wr32(p + 4, 0x1 | 0x2 | 0x4 | 0x8 | 0x1000 | 0x40000); wr32(p + 8, (u32)GH); wr32(p + 12, (u32)GW); wr32(p + 16, (u32)GW * 2); wr32(p + 24, 60); put_fmt(p + 72, &F565); u32 a[2] = { p, cx }; guest_call(cb, 2, a); gheap_free(p); hle_ret(0); }

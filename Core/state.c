@@ -3,6 +3,9 @@
 #include "state.h"
 #include <stdlib.h>
 #include <pthread.h>
+#ifdef __ANDROID__
+#include <sys/mman.h>
+#endif
 
 typedef struct { char name[16]; void *ptr; u32 size; } Region;
 static Region regions[16]; static int nregions;
@@ -79,10 +82,20 @@ int emu_state_size(const char *path) {
     if (fread(hdr, 4, 2, f) == 2 && hdr[0] == MAGIC) { u32 v = hdr[1] - VERSION; r = v == 0 ? 640 << 16 | 480 : (int)((v >> 20) << 16 | (v >> 8 & 0xfff)); }
     fclose(f); return r;
 }
+/* Omitted ranges in a save are zero. On Android M is a private anonymous
+   mapping. Drop the old pages in one operation per gap, without dirtying
+   untouched pages by writing zeroes into every 32 KiB chunk. */
+static void clear_gap(u32 begin, u32 end) {
+#ifdef __ANDROID__
+    if (madvise(M + begin, end - begin, MADV_DONTNEED) == 0) return;
+#endif
+    static const u8 zero[CH];
+    for (u32 p = begin; p < end; p += CH)
+        if (memcmp(M + p, zero, CH)) memset(M + p, 0, CH);
+}
 // Saves are written to a new file and renamed, so both passes see the same open file.
 static int read_pages(FILE *f, int apply) {
     static u8 in[CH * 2], scratch[CH];
-    static const u8 zero[CH];
     u32 next = 0x10000;
     for (;;) {
         u32 h[2];
@@ -90,8 +103,7 @@ static int read_pages(FILE *f, int apply) {
         int end = h[0] == 0xffffffffu;
         u32 a = end ? MEM_SIZE : h[0];
         if (a < next || (a % CH) || (!end && a > MEM_SIZE - CH)) return 0;
-        if (apply) for (; next < a; next += CH)
-            if (memcmp(M + next, zero, CH)) memset(M + next, 0, CH);
+        if (apply && next < a) clear_gap(next, a);
         if (end) return h[1] == 0;
         u8 *dst = apply ? M + a : scratch;
         if (h[1] == (0x80000000u | CH)) {
@@ -120,7 +132,7 @@ static int do_load(const char *path) {
     for (int i = 0; i < nregions; i++) memcpy(regions[i].ptr, tmp[i], regions[i].size);
     hle_names_load(nb, (int)ns);
     { void *jc = C.jit_jc; u64 sp = C.jit_sp; C = c; C.jit_jc = jc; C.jit_sp = sp; C.jit_link = 0; C.stop = 1; }
-    vtime_set(vt); jit_flush(); ir_flush(); for (int i = 0; i < nonload; i++) onload[i](); ok = 1;
+    vtime_set(vt); jit_flush(); { extern void ir_flush(void); ir_flush(); } for (int i = 0; i < nonload; i++) onload[i](); ok = 1;
 done:
     for (int i = 0; i < 16; i++) free(tmp[i]); free(nb); fclose(f); return ok;
 }

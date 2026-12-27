@@ -361,7 +361,7 @@ int emu_view_frame(int *w, int *h, int *is_new) {
        speech generation, 4 staff_roll credits. */
     *is_new = (seen_frame != frame_no ? 1 : 0)
             | (s->speech_gen && s->speech_gen != speech_generation ? 2 : 0)
-            | (s->field.flag ? 4 : 0);
+            | (s->field.credits ? 4 : 0);
     seen_frame = frame_no;
     *w = s->w; *h = s->h; GLuint t = s->tex; GLsync fence = s->fence; s->fence = NULL; pthread_mutex_unlock(&smx);
     /* Called with the UI context current: make its GPU wait for the blit

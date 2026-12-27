@@ -1,230 +1,140 @@
-/* Cheats, ported from Android v1.3.28 (see android-port-v1328/NATIVE_ANALYSIS.md §2).
-   Code patches are only written when every site holds either the original or the patched
-   bytes, so a different exe build is left alone (ready stays 0 and every entry point is a
-   no-op).  Patches are applied outside translated code: cheat_tick() (input polling) asks
-   the CPU loop to stop, cheat_service() (between cpu_exec runs) steps the interpreter out
-   of the patched regions before writing.  Flag meanings are the analysis' best reading:
-     bit0 invincible, bit1 magic/CP refill, bit2 one-hit battle win, bit3 no contact battle
-   plus an experience/money multiplier on two guest counters and one-shot heal/money. */
+/* Cheats, chosen in the app menu. All of them are off unless the player turns them on, and turning one off puts the game's own code
+   back byte for byte.
+
+   Characters: h = 0x91C83C + id * 0x804, the party's ids at 0x92C8BC, their number at 0x92C954. The names of the fields are those the
+   game's own test commands use (0x5C3DF8 on): +0x20 level, +0x2C / +0x30 hp and its maximum, +0x34 / +0x38 "shp" (the armour bar),
+   +0x3C..+0x50 the three kinds of magic points and their maxima, +0x54 cp (up to 100), +0x69C state bits, +0x6F4 the figure on the
+   battle field, +0x77C experience. Enemies: six of 0xC8 bytes at 0x93017C: hp, maximum, armour.
+
+   No harm:  the game has a state in which hits leave the last point of hp (bit 0x40: "and eax, 0x40; test; je"). Every such test in
+             the party's hit code (0x5478A7) takes that way, so a blow stronger than all hp cannot kill either; the bars are filled up
+             in every frame. Bad states are not entered (0x5CE6C7) and the messages "die" and "turn to stone" are not heard. Someone
+             whose hp are already gone dies as usual, so switching it on in the middle of a fall leaves nobody half dead.
+   No fights: only the two places where a wandering enemy that touches the leader starts a fight (0x467F8A, 0x471A63), and only if its
+             fight has no scenes of its own. Fights the story starts, and enemies the story needs, stay as they are.
+   One blow: enemies have one point of hp. In a fight with scenes (frame + 0x524 is the line of its ::Event block, -1 without) only
+             from the first hit on: scenes such as "hp < 100" and "death" then come in their order. Not in the two fights that end by
+             retreating and not in the training ground, where the way to win is part of the lesson.
+   Rewards:  experience and gold are summed up at 0x919574 / 0x919578 as enemies fall and handed out when the fight is over: what is
+             added there is multiplied. */
 #include "emu.h"
+#include "api.h"
 #include "state.h"
+#include "cheat.h"
+#include <string.h>
 
-static volatile int apply_pending, ready, flags, mult = 1;
-static volatile int pending_do;            /* bit0 heal, bit1 money */
-static u32 prev_counter[2];
+#define PARTY_N   0x92C954u
+#define PARTY_ID  0x92C8BCu
+#define HERO(id)  (0x91C83Cu + (id) * 0x804u)
+#define ENEMY(i)  (0x93017Cu + (u32)(i) * 0xC8u)
+#define GOLD      0x91C800u
+#define GOLD_MAX  999999u
+#define EXP_SUM   0x919574u
+#define GOLD_SUM  0x919578u
+#define HEALALL   0x5CD18Au
 
-#define FRAME_PTR   0x6A4758u
-#define VT_FIELD    0x629D70u
-#define PARTY_N     0x92C954u
-#define PARTY_IDS   0x92C8BCu
-#define CHAR_BASE   0x91C83Cu
-#define CHAR_STRIDE 0x804u
-#define GOLD        0x91C800u
-static const u32 COUNTER[2] = { 0x919574u, 0x919578u };
+static volatile int flags, reward = 1, dirty = 1; static u32 todo; static u32 seen[2]; static volatile int fits = 1;
+extern u32 guest_call(u32 target, int n, const u32 *args);
+static int s32at(u32 a) { return (s32)rd32(a); }
 
-/* the field frame is up and the party list is sane */
-static int valid_party(u32 *frame_out, int *n_out) {
-    if (!M) return 0;
-    u32 frame = rd32(FRAME_PTR);
-    if (!gok(frame, 0x98F) || rd32(frame) != VT_FIELD) return 0;
-    int n = (int)rd32(PARTY_N);
-    if (n < 1 || n > 16) return 0;
-    for (int i = 0; i < n; i++) if (rd32(PARTY_IDS + 4 * (u32)i) > 0x1F) return 0;
-    if (frame_out) *frame_out = frame;
-    if (n_out) *n_out = n;
-    return 1;
-}
-
-/* ---- code patches ---------------------------------------------------- */
-static const u8 je5[] = { 0x74, 0x05 }, nop2[] = { 0x90, 0x90 }, je1f[] = { 0x74, 0x1F };
-static const u8 p3_orig[] = { 0x83,0x7D,0x0C,0x01,0x74,0x0C,0x83,0x7D,0x0C,0x02,0x74,0x06,
-                              0x83,0x7D,0x0C,0x04,0x75,0x32,0x68,0x6C,0x9F,0x66,0x00 };
-static const u8 p3_patch[] = { 0x81,0x7D,0x0C,0x80,0x00,0x00,0x00,0x75,0x09,0x8B,0x45,0x08,
-                               0x83,0x78,0x2C,0x00,0x7E,0x32,0xE9,0xB0,0x03,0x00,0x00 };
-/* contact-battle trigger: three getter calls checking +0x910/+0x87C/+0x934, patched to
-   reuse the first result and skip the trigger when the contact object's +0x114 is -1 */
-static const u8 p4_orig[] = { 0x8B,0x4D,0xF8,0xE8,0x9E,0x48,0x00,0x00,0x83,0xB8,0x10,0x09,0x00,0x00,0x00,0x75,0x66,
-                              0x8B,0x4D,0xF8,0xE8,0x8D,0x48,0x00,0x00,0x83,0xB8,0x7C,0x08,0x00,0x00,0x00,0x75,0x55,
-                              0x8B,0x4D,0xF8,0xE8,0x7C,0x48,0x00,0x00,0x83,0xB8,0x34,0x09,0x00,0x00,0x00,0x75,0x44 };
-static const u8 p4_patch[] = { 0x8B,0x4D,0xF8,0xE8,0x9E,0x48,0x00,0x00,0x83,0xB8,0x10,0x09,0x00,0x00,0x00,0x75,0x66,
-                               0x83,0xB8,0x7C,0x08,0x00,0x00,0x00,0x75,0x5D,
-                               0x83,0xB8,0x34,0x09,0x00,0x00,0x00,0x75,0x54,
-                               0x8B,0x4D,0xF8,0x83,0xB9,0x14,0x01,0x00,0x00,0xFF,0x74,0x48,0x90,0x90,0x90,0x90 };
-static const u8 p5_orig[] = { 0x8B,0x4D,0xF8,0xE8,0xC5,0xAD,0xFF,0xFF,0x83,0xB8,0x10,0x09,0x00,0x00,0x00,0x75,0x66,
-                              0x8B,0x4D,0xF8,0xE8,0xB4,0xAD,0xFF,0xFF,0x83,0xB8,0x7C,0x08,0x00,0x00,0x00,0x75,0x55,
-                              0x8B,0x4D,0xF8,0xE8,0xA3,0xAD,0xFF,0xFF,0x83,0xB8,0x34,0x09,0x00,0x00,0x00,0x75,0x44 };
-static const u8 p5_patch[] = { 0x8B,0x4D,0xF8,0xE8,0xC5,0xAD,0xFF,0xFF,0x83,0xB8,0x10,0x09,0x00,0x00,0x00,0x75,0x66,
-                               0x83,0xB8,0x7C,0x08,0x00,0x00,0x00,0x75,0x5D,
-                               0x83,0xB8,0x34,0x09,0x00,0x00,0x00,0x75,0x54,
-                               0x8B,0x4D,0xF8,0x83,0xB9,0x14,0x01,0x00,0x00,0xFF,0x74,0x48,0x90,0x90,0x90,0x90 };
-_Static_assert(sizeof p3_orig == 23 && sizeof p3_patch == 23, "patch 3 length");
-_Static_assert(sizeof p4_orig == 51 && sizeof p4_patch == 51, "patch 4 length");
-_Static_assert(sizeof p5_orig == 51 && sizeof p5_patch == 51, "patch 5 length");
-
-typedef struct { u32 addr; u8 len, mask; const u8 *orig, *patch; } Patch;
-static const Patch PATCHES[] = {
-    { 0x5479FEu, 2, 1, je5, nop2 },
-    { 0x547930u, 2, 1, je5, nop2 },
-    { 0x5CE6DAu, 23, 1, p3_orig, p3_patch },
-    { 0x467F8Au, 51, 8, p4_orig, p4_patch },
-    { 0x471A63u, 51, 8, p5_orig, p5_patch },
+/* ---------------- code ---------------- */
+typedef struct { u32 at; u8 n, group; u8 was[52], now[52]; } Patch;
+static const u32 LAST_POINT[10] = { 0x547DA8, 0x547E91, 0x547F22, 0x548200, 0x5482E9, 0x54837A, 0x5486ED, 0x5487A8, 0x548AF6, 0x548BB1 };
+static const Patch PATCH[] = {
+    { 0x5479FE, 2, CHEAT_GOD, { 0x74, 0x05 }, { 0x90, 0x90 } },         /* 0x2739 "die" */
+    { 0x547930, 2, CHEAT_GOD, { 0x74, 0x05 }, { 0x90, 0x90 } },         /* 0x2749 "turn to stone" */
+    /* setting a state: cmp [state], 0x80; jne out; mov eax, [who]; cmp [eax + hp], 0; jle on; out: jmp 0x5CEAA1. The way that
+       clears states has left before this point */
+    { 0x5CE6DA, 23, CHEAT_GOD,
+      { 0x83, 0x7D, 0x0C, 0x01, 0x74, 0x0C, 0x83, 0x7D, 0x0C, 0x02, 0x74, 0x06, 0x83, 0x7D, 0x0C, 0x04, 0x75, 0x32, 0x68, 0x6C, 0x9F, 0x66, 0x00 },
+      { 0x81, 0x7D, 0x0C, 0x80, 0x00, 0x00, 0x00, 0x75, 0x09, 0x8B, 0x45, 0x08, 0x83, 0x78, 0x2C, 0x00, 0x7E, 0x32, 0xE9, 0xB0, 0x03, 0x00, 0x00 } },
+    /* touching an enemy: the frame is asked for once instead of three times, which leaves room for
+       mov ecx, [who]; cmp [ecx + 0x114], -1; je out */
+    { 0x467F8A, 51, CHEAT_CALM,
+      { 0x8B, 0x4D, 0xF8, 0xE8, 0x9E, 0x48, 0, 0, 0x83, 0xB8, 0x10, 0x09, 0, 0, 0, 0x75, 0x66, 0x8B, 0x4D, 0xF8, 0xE8, 0x8D, 0x48, 0, 0, 0x83, 0xB8, 0x7C, 0x08, 0, 0, 0, 0x75, 0x55,
+        0x8B, 0x4D, 0xF8, 0xE8, 0x7C, 0x48, 0, 0, 0x83, 0xB8, 0x34, 0x09, 0, 0, 0, 0x75, 0x44 },
+      { 0x8B, 0x4D, 0xF8, 0xE8, 0x9E, 0x48, 0, 0, 0x83, 0xB8, 0x10, 0x09, 0, 0, 0, 0x75, 0x66, 0x83, 0xB8, 0x7C, 0x08, 0, 0, 0, 0x75, 0x5D, 0x83, 0xB8, 0x34, 0x09, 0, 0, 0, 0x75, 0x54,
+        0x8B, 0x4D, 0xF8, 0x83, 0xB9, 0x14, 0x01, 0, 0, 0xFF, 0x74, 0x48, 0x90, 0x90, 0x90, 0x90 } },
+    { 0x471A63, 51, CHEAT_CALM,
+      { 0x8B, 0x4D, 0xF8, 0xE8, 0xC5, 0xAD, 0xFF, 0xFF, 0x83, 0xB8, 0x10, 0x09, 0, 0, 0, 0x75, 0x66, 0x8B, 0x4D, 0xF8, 0xE8, 0xB4, 0xAD, 0xFF, 0xFF, 0x83, 0xB8, 0x7C, 0x08, 0, 0, 0, 0x75, 0x55,
+        0x8B, 0x4D, 0xF8, 0xE8, 0xA3, 0xAD, 0xFF, 0xFF, 0x83, 0xB8, 0x34, 0x09, 0, 0, 0, 0x75, 0x44 },
+      { 0x8B, 0x4D, 0xF8, 0xE8, 0xC5, 0xAD, 0xFF, 0xFF, 0x83, 0xB8, 0x10, 0x09, 0, 0, 0, 0x75, 0x66, 0x83, 0xB8, 0x7C, 0x08, 0, 0, 0, 0x75, 0x5D, 0x83, 0xB8, 0x34, 0x09, 0, 0, 0, 0x75, 0x54,
+        0x8B, 0x4D, 0xF8, 0x83, 0xB9, 0x14, 0x01, 0, 0, 0xFF, 0x74, 0x48, 0x90, 0x90, 0x90, 0x90 } },
 };
-/* ten more je +0x1f tied to flag bit0 */
-static const u32 EXTRA[] = { 0x547DA8u, 0x547E91u, 0x547F22u, 0x548200u, 0x5482E9u,
-                             0x54837Au, 0x5486EDu, 0x5487A8u, 0x548AF6u, 0x548BB1u };
-
-static int bytes_eq(u32 a, const u8 *b, int n) {
-    if (!gok(a, (u32)n)) return 0;
-    for (int i = 0; i < n; i++) if (rd8(a + (u32)i) != b[i]) return 0;
+#define NPATCH (int)(sizeof PATCH / sizeof PATCH[0])
+static int is(u32 a, const u8 *b, int n) { for (int i = 0; i < n; i++) if (rd8(a + (u32)i) != b[i]) return 0; return 1; }
+static int known(void) {
+    for (int i = 0; i < NPATCH; i++) if (!is(PATCH[i].at, PATCH[i].was, PATCH[i].n) && !is(PATCH[i].at, PATCH[i].now, PATCH[i].n)) return 0;
+    for (int i = 0; i < 10; i++) { u32 a = LAST_POINT[i]; int v = rd8(a) << 8 | rd8(a + 1); if (v != 0x741F && v != 0x9090) return 0; }
     return 1;
 }
-static void write_bytes(u32 a, const u8 *b, int n) { for (int i = 0; i < n; i++) wr8(a + (u32)i, b[i]); }
-
-static void cheat_apply(void) {
-    if (!M) return;
-    apply_pending = 0;
-    for (unsigned i = 0; i < sizeof PATCHES / sizeof *PATCHES; i++) {
-        const Patch *p = &PATCHES[i];
-        if (!bytes_eq(p->addr, p->orig, p->len) && !bytes_eq(p->addr, p->patch, p->len)) goto unexpected;
-    }
-    for (unsigned i = 0; i < sizeof EXTRA / sizeof *EXTRA; i++)
-        if (!bytes_eq(EXTRA[i], je1f, 2) && !bytes_eq(EXTRA[i], nop2, 2)) goto unexpected;
-    ready = 1;
-    int f = flags, changed = 0;
-    for (unsigned i = 0; i < sizeof PATCHES / sizeof *PATCHES; i++) {
-        const Patch *p = &PATCHES[i];
-        const u8 *want = f & p->mask ? p->patch : p->orig;
-        if (!bytes_eq(p->addr, want, p->len)) { write_bytes(p->addr, want, p->len); changed = 1; }
-    }
-    for (unsigned i = 0; i < sizeof EXTRA / sizeof *EXTRA; i++) {
-        const u8 *want = f & 1 ? nop2 : je1f;
-        if (!bytes_eq(EXTRA[i], want, 2)) { write_bytes(EXTRA[i], want, 2); changed = 1; }
-    }
+static int put(u32 a, const u8 *b, int n) { if (is(a, b, n)) return 0; for (int i = 0; i < n; i++) wr8(a + (u32)i, b[i]); return 1; }
+static void apply(void) {
+    dirty = 0; fits = known(); if (!fits) { emu_log("cheat: game code not as expected, left alone"); return; }
+    static const u8 je[2] = { 0x74, 0x1F }, nop[2] = { 0x90, 0x90 }; int changed = 0, f = flags;
+    for (int i = 0; i < NPATCH; i++) changed |= put(PATCH[i].at, f & PATCH[i].group ? PATCH[i].now : PATCH[i].was, PATCH[i].n);
+    for (int i = 0; i < 10; i++) changed |= put(LAST_POINT[i], f & CHEAT_GOD ? nop : je, 2);
     if (changed) jit_flush();
-    return;
-unexpected:
-    ready = 0;
-    emu_log("cheat: game code not as expected, left alone");
 }
-
-/* eip inside (or just past) a patch site: do not rewrite code under the CPU */
-static int eip_danger(u32 eip) {
-    static const u32 range[][2] = { { 0x46C830u, 0x46C83Fu }, { 0x467F8Bu, 0x467FBDu },
-                                    { 0x471A64u, 0x471A96u }, { 0x5CE6DBu, 0x5CE6F1u } };
-    static const u32 exact[] = { 0x547931u, 0x5479FFu, 0x547DA9u, 0x547E92u, 0x547F23u, 0x548201u,
-                                 0x5482EAu, 0x54837Bu, 0x5486EEu, 0x5487A9u, 0x548AF7u, 0x548BB2u };
-    for (unsigned i = 0; i < sizeof range / sizeof *range; i++)
-        if (eip >= range[i][0] && eip <= range[i][1]) return 1;
-    for (unsigned i = 0; i < sizeof exact / sizeof *exact; i++) if (eip == exact[i]) return 1;
+/* A pause can stop the game anywhere, even between two instructions that are about to be replaced, or in the little function they
+   call (0x46C830, it only returns the frame): let it walk out of there first. */
+static int inside(void) {
+    u32 e = C.eip; if (e >= 0x46C830 && e < 0x46C840) return 1;
+    for (int i = 0; i < NPATCH; i++) if (e > PATCH[i].at && e < PATCH[i].at + PATCH[i].n) return 1;
+    for (int i = 0; i < 10; i++) if (e == LAST_POINT[i] + 1) return 1;
     return 0;
 }
 
-/* called between cpu_exec runs, when no translated code is executing */
-void cheat_service(void) {
-    if (!apply_pending) return;
-    for (int i = 0; i < 200 && C.stop == 0 && eip_danger(C.eip); i++) interp_one();
-    if (eip_danger(C.eip)) return;          /* try again next time */
-    cheat_apply();
+/* ---------------- data, once per game frame ---------------- */
+static u32 frame_(void) { u32 f = rd32(0x6A4758); return gok(f, 0x990) && rd32(f) == 0x629D70 ? f : 0; }
+static int party(void) { int n = s32at(PARTY_N); if (n < 1 || n > 16) return 0; for (int i = 0; i < n; i++) if (rd32(PARTY_ID + 4 * (u32)i) > 31) return 0; return n; }
+static void fill(u32 cur, u32 max) { int m = s32at(max); if (m > 0 && s32at(cur) < m) wr32(cur, (u32)m); }
+static int falling(u32 h, int fight) {
+    if (rd32(h + 0x69C) & 0x80) return 1; u32 o = rd32(h + 0x6F4); if (!fight || !gok(o, 0x60)) return 0;
+    u32 st = rd32(o + 0x54); return st == 0x2718 || st == 0x272B;
 }
-
-/* ---- per-frame tick (input polling) ---------------------------------- */
-static void fill(u32 ch, u32 cur, u32 max) {
-    s32 mx = (s32)rd32(ch + max), cu = (s32)rd32(ch + cur);
-    if (mx > 0 && cu < mx) wr32(ch + cur, (u32)mx);
+/* the training ground, and the two fights that end by retreating */
+static int lesson(u32 f) {
+    static const char *const no[] = { "tran_training", "emperor_dungeon07", "2_lachry_vally02" };
+    char m[32] = ""; u32 cx = rd32(f + 8); if (!gok(cx, 0xE8)) return 0; u32 p = rd32(cx + 0xE0), n = rd32(cx + 0xE4); if (!gok(p, 32) || n >= sizeof m) return 0;
+    for (u32 i = 0; i < n; i++) { u8 c = rd8(p + i); m[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); }
+    for (int i = 0; i < 3; i++) if (!strcmp(m, no[i])) return 1;
+    return 0;
 }
-static void map_name(u32 frame, char out[32]) {
-    out[0] = 0;
-    u32 ctx = rd32(frame + 8);
-    if (!gok(ctx, 0xF0)) return;
-    u32 p = rd32(ctx + 0xE0), len = rd32(ctx + 0xE4);   /* std::string at ctx+0xDC */
-    if (len >= 0x20 || !gok(p, len)) return;
-    for (u32 i = 0; i < len; i++) { u8 c = rd8(p + i); out[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); }
-    out[len] = 0;
+static u32 more(u32 at, u32 *last, int by) {
+    u32 v = rd32(at); if (v > *last && v <= GOLD_MAX && by > 1) { u64 w = *last + (u64)(v - *last) * (u32)by; v = w > GOLD_MAX ? GOLD_MAX : (u32)w; wr32(at, v); }
+    return *last = v;
 }
-
 void cheat_tick(void) {
-    if (apply_pending) C.stop = 1;          /* make cheat_service get its chance */
-    if (!ready) return;
-    int m = mult;
-    for (int i = 0; i < 2; i++) {           /* experience / money counters */
-        u32 cur = rd32(COUNTER[i]);
-        if (m >= 2 && cur <= 999999 && cur > prev_counter[i]) {
-            u32 v = prev_counter[i] + (cur - prev_counter[i]) * (u32)m;
-            cur = v > 999999 ? 999999 : v;
-        }
-        wr32(COUNTER[i], cur);
-        prev_counter[i] = cur;              /* spending lowers it too, so re-earning multiplies again */
+    if (dirty) cpu_stop = 1;                    /* a menu closed while the game was in a call from Windows: come out to cheat_service() */
+    if (!fits) return;
+    more(EXP_SUM, &seen[0], reward); more(GOLD_SUM, &seen[1], reward);
+    int f = flags; u32 fr; int n; if (!f && !todo) return;
+    if (!(fr = frame_()) || !(n = party())) return;
+    int mode = s32at(fr + 0x64), fight = mode == 2 || mode == 3;
+    for (int i = 0; i < n && f & (CHEAT_GOD | CHEAT_MAGIC); i++) {
+        u32 h = HERO(rd32(PARTY_ID + 4 * (u32)i));
+        if (f & CHEAT_GOD && !falling(h, fight)) { fill(h + 0x2C, h + 0x30); fill(h + 0x34, h + 0x38); }
+        if (f & CHEAT_MAGIC) { for (u32 k = 0x3C; k < 0x54; k += 8) fill(h + k, h + k + 4); if (fight && s32at(h + 0x54) < 100) wr32(h + 0x54, 100); }
     }
-    int f = flags;
-    if (!(f | pending_do)) return;
-    u32 frame; int party_n;
-    if (!valid_party(&frame, &party_n)) return;
-    int in_battle = (rd32(frame + 0x64) & ~1u) == 2;    /* screen mode 2 or 3 */
+    if (f & CHEAT_BLOW && fight) {
+        int scenes = s32at(fr + 0x524) != -1;
+        if (!scenes || !lesson(fr)) for (int i = 0; i < 6; i++) { u32 e = ENEMY(i); int hp = s32at(e), max = s32at(e + 4); if (hp > 1 && (!scenes || hp < max)) wr32(e, 1); }
+    }
+    if (__atomic_fetch_and(&todo, ~(u32)CHEAT_DO_GOLD, __ATOMIC_SEQ_CST) & CHEAT_DO_GOLD) wr32(GOLD, GOLD_MAX);
+    /* the game's own "healall"; not while the picture changes from one place to the next */
+    if (rd32(fr + 0x34) == 0 && __atomic_fetch_and(&todo, ~(u32)CHEAT_DO_HEAL, __ATOMIC_SEQ_CST) & CHEAT_DO_HEAL) { u32 cx = C.r[ECX]; C.r[ECX] = 0x91C4E0; guest_call(HEALALL, 0, NULL); C.r[ECX] = cx; }
+}
+/* the emulation thread's loop calls this before it runs game code */
+void cheat_service(void) {
+    if (!dirty) return; extern void interp_one(void);
+    for (int i = 0; i < 200 && inside() && !cpu_halted; i++) interp_one();
+    if (!inside()) apply();
+}
+static void on_load(void) { seen[0] = rd32(EXP_SUM); seen[1] = rd32(GOLD_SUM); __atomic_store_n(&todo, 0, __ATOMIC_SEQ_CST); apply(); }
+void cheat_init(void) { seen[0] = seen[1] = 0; todo = 0; state_on_load(on_load); apply(); }
 
-    if ((f & 3) && party_n > 0) {
-        for (int i = 0; i < party_n; i++) {
-            u32 ch = CHAR_BASE + rd32(PARTY_IDS + 4 * (u32)i) * CHAR_STRIDE;
-            if (!gok(ch, 0x6F8)) continue;
-            if ((f & 1) && !(rd8(ch + 0x69C) & 0x80)) {         /* not dead/down */
-                u32 ptr = rd32(ch + 0x6F4);
-                int skip = in_battle && gok(ptr, 0x58) &&
-                           (rd32(ptr + 0x54) == 10008 || rd32(ptr + 0x54) == 10027);
-                if (!skip) { fill(ch, 0x2C, 0x30); fill(ch, 0x34, 0x38); }
-            }
-            if (f & 2) {
-                fill(ch, 0x3C, 0x40); fill(ch, 0x44, 0x48); fill(ch, 0x4C, 0x50);
-                if (in_battle && (s32)rd32(ch + 0x54) < 100) wr32(ch + 0x54, 100);
-            }
-        }
-    }
-    if ((f & 4) && in_battle) {             /* enemies drop to 1, except where that breaks the scene */
-        char map[32]; map_name(frame, map);
-        if (strcmp(map, "tran_training") && strcmp(map, "emperor_dungeon07") && strcmp(map, "2_lachry_vally02")) {
-            int force = (s32)rd32(frame + 0x524) == -1;
-            for (int i = 0; i < 6; i++) {
-                u32 base = 0x93017Cu + (u32)i * 0xC8;
-                s32 cur = (s32)rd32(base), max = (s32)rd32(base + 4);
-                if (cur >= 2 && (force || cur < max)) wr32(base, 1);
-            }
-        }
-    }
-    if (__atomic_fetch_and(&pending_do, ~2, __ATOMIC_SEQ_CST) & 2) wr32(GOLD, 999999);
-    if ((pending_do & 1) && rd32(frame + 0x34) == 0) {          /* else keep the bit and retry next tick */
-        __atomic_fetch_and(&pending_do, ~1, __ATOMIC_SEQ_CST);
-        u32 saved = C.r[ECX]; C.r[ECX] = 0x91C4E0u;
-        guest_call(0x5CD18Au, 0, NULL);
-        C.r[ECX] = saved;
-    }
-}
-
-/* ---- frontend API ----------------------------------------------------- */
-void emu_set_cheats(int f, int m) {
-    flags = f & 0xF;
-    mult = m > 10 ? 10 : m;
-    if (mult < 2) mult = 1;
-    apply_pending = 1;
-}
-int emu_cheat_do(int what) {
-    if (!ready || !valid_party(NULL, NULL)) return 0;
-    __atomic_or_fetch(&pending_do, what & 3, __ATOMIC_SEQ_CST);
-    return 1;
-}
-int emu_cheat_gold(void) {
-    if (!ready) return -2;
-    if (!valid_party(NULL, NULL)) return -1;
-    int g = (int)rd32(GOLD);
-    return g > 0 ? g : 0;
-}
-
-static void cheat_on_load(void) {
-    prev_counter[0] = rd32(COUNTER[0]);
-    prev_counter[1] = rd32(COUNTER[1]);
-    __atomic_exchange_n(&pending_do, 0, __ATOMIC_SEQ_CST);
-    cheat_apply();
-}
-void cheat_init(void) {
-    prev_counter[0] = prev_counter[1] = 0;
-    __atomic_exchange_n(&pending_do, 0, __ATOMIC_SEQ_CST);
-    state_on_load(cheat_on_load);
-    cheat_apply();
-}
+/* ---------------- any thread ---------------- */
+void emu_set_cheats(int f, int times) { flags = f & (CHEAT_GOD | CHEAT_MAGIC | CHEAT_BLOW | CHEAT_CALM); reward = times < 1 ? 1 : times > 10 ? 10 : times; dirty = 1; }
+int emu_cheat_do(int what) { if (emu_cheat_gold() < 0) return 0; __atomic_or_fetch(&todo, (u32)what & (CHEAT_DO_HEAL | CHEAT_DO_GOLD), __ATOMIC_SEQ_CST); return 1; }
+int emu_cheat_gold(void) { if (!fits) return -2; if (!M || !frame_() || !party()) return -1; int g = s32at(GOLD); return g < 0 ? 0 : g; }

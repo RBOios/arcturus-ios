@@ -48,7 +48,7 @@ static void parse(Avi *a, u32 p, u32 e, int depth, int *st, u32 *movi, u32 *movi
     while (p + 8 <= e && vfs_read(a->f, p, h, 12) >= 8) {
         u32 id = le(h), n = le(h + 4), d = p + 8; if (n > e - d) n = e - d;
         if (id == CC('L','I','S','T') || id == CC('R','I','F','F')) {
-            u32 t = le(h + 8); if (t == CC('m','o','v','i')) { *movi = d; *moviend = d + n; if (scan) parse(a, d + 4, d + n, depth + 1, st, movi, moviend, 1); }
+            u32 t = le(h + 8); if (t == CC('m','o','v','i')) { if (!*movi) { *movi = d; *moviend = d + n; } if (scan) parse(a, d + 4, d + n, depth + 1, st, movi, moviend, 1); }
             else if (depth < 6 && (!scan || t == CC('r','e','c',' ') || t == CC('A','V','I',' '))) parse(a, d + 4, d + n, depth + 1, st, movi, moviend, scan);
         } else if (!scan && id == CC('s','t','r','h')) { u8 s[56] = { 0 }; vfs_read(a->f, d, s, n < 56 ? n : 56); *st = le(s) == CC('v','i','d','s') ? 1 : le(s) == CC('a','u','d','s') ? 2 : 0; if (*st == 1) memcpy(a->sh, s, 56); }
         else if (!scan && id == CC('s','t','r','f')) { u8 s[64] = { 0 }; u32 k = n < 64 ? n : 64; vfs_read(a->f, d, s, k); if (*st == 1) { memcpy(a->sf, s, 64); a->sfn = k; } else if (*st == 2 && s[0] == 1) { a->achn = s[2]; a->arate = le(s + 4); a->abits = s[14]; } }
@@ -116,6 +116,7 @@ static void mm_close(void) { rplay = 0; avi_close(&ma); vclose(&mv); mlast = -1;
 static int mm_open(void) { mm_close(); if (!avi_open(&ma, MS.mm.rel) || !vopen(&mv, (int)le(ma.sf + 4), (int)le(ma.sf + 8))) return 0; mlast = -1; return 1; }
 static void mm_sound(double ms) {            /* keep about a second of sound ready and in step with the picture */
     extern double emu_speed; if (ma.arate != 44100 || ma.achn != 2 || ma.abits != 16) return; if (emu_speed > 1.01) { rplay = 0; return; }
+    if (ms < 0) ms = 0;
     u32 t = (u32)(ms * 44.1), pos = 0; int far = rr > t + 8000 || rr + 8000 < t || !rplay;
     if (far) { rplay = 0; for (aw_chunk = 0; (int)aw_chunk < ma.na && pos + ma.a[aw_chunk].len / 4 <= t; aw_chunk++) pos += ma.a[aw_chunk].len / 4; rw = pos; rr = t; }
     while ((int)aw_chunk < ma.na && rw < t + 44100) { Chunk *c = &ma.a[aw_chunk++]; u8 *d = avi_chunk(&ma, c); u32 n = c->len / 4; for (u32 i = 0; i < n; i++) memcpy(&ring[((rw + i) & (RING - 1)) * 2], d + i * 4, 4); __sync_synchronize(); rw += n; }
@@ -135,7 +136,9 @@ static void m_CreateSample(void) { MS.mm.surf = MS.mm.open ? d3d_make_surface((u
 static void m_GetSurface(void) { wr32(ARG(1), MS.mm.surf); if (ARG(2)) { wr32(ARG(2), 0); wr32(ARG(2) + 4, 0); wr32(ARG(2) + 8, (u32)mv.w); wr32(ARG(2) + 12, (u32)mv.h); } hle_ret(0); }
 static void m_Update(void) {
     if (!MS.mm.open || !MS.mm.run) { hle_ret(0x40003); return; } if (!ma.f && !mm_open()) { hle_ret(0x40003); return; }
-    double ms = vtime_msf() - MS.mm.t0, per = 1000.0 * le(ma.sh + 20) / (le(ma.sh + 24) ? le(ma.sh + 24) : 30); int f = (int)(ms / per); mm_sound(ms);
+    double ms = vtime_msf() - MS.mm.t0; if (ms < 0) ms = 0;
+    u32 sc = le(ma.sh + 20), rt = le(ma.sh + 24); if (!sc) sc = 1; if (!rt) rt = 30;
+    double per = 1000.0 * sc / rt; int f = (int)(ms / per); if (f < 0) f = 0; mm_sound(ms);
     if (f >= ma.nv) { rplay = 0; hle_ret(0x40003); return; } if (f == MS.mm.frame) { extern int det_mode; idle_hint(1); if (!det_mode) host_sleep_us(700); hle_retry(); return; }
     avi_seek(&ma, &mv, &mlast, f); MS.mm.frame = f; u32 b, p, w, h; if (mv.have && d3d_surface_info(MS.mm.surf, &b, &p, &w, &h) && (int)w >= mv.w && (int)h >= mv.h) { vrgb565(&mv, M + b, (int)p, 0); d3d_surface_changed(MS.mm.surf); } hle_ret(0);
 }
